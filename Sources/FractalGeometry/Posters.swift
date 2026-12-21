@@ -1,0 +1,133 @@
+// The poster scenes: geometry from poster.txt, views and render settings from render-dragon and SConstruct
+
+import Foundation
+import simd
+
+public enum Material: String, Sendable {
+  case colors  // Diffuse, one random wheel color per representative
+  case gold  // Smooth gold conductor
+}
+
+public struct Camera: Sendable {
+  public var origin: SIMD3<Double>
+  public var target: SIMD3<Double>
+  public var up = SIMD3<Double>(0, 0, 1)
+  public var fov = 60.0  // Horizontal, degrees (Mitsuba's default fovAxis x)
+
+  public init(origin: SIMD3<Double>, target: SIMD3<Double>) {
+    self.origin = origin
+    self.target = target
+  }
+}
+
+public struct PosterScene: Sendable {
+  public var name: String
+  public var surface: SurfaceParams
+  public var camera: Camera
+  public var sunDirection = SIMD3<Double>(0.1, 0.1, 1)
+  public var colorSeed: UInt32 = 1618
+  public var material = Material.colors
+  public var width: Int
+  public var height: Int
+  public var maxDepth = 10
+  /// Reference render in ../renders, at its own resolution
+  public var reference: String
+}
+
+/// render-dragon's camera pullback: move the origin away from the target by a fraction of their distance
+func pullback(_ o: SIMD3<Double>, _ t: SIMD3<Double>, _ f: Double) -> SIMD3<Double> { o + f * (o - t) }
+
+public enum Posters {
+  static var dragon: SurfaceParams {
+    var p = SurfaceParams(type: .dragon, level: 19)
+    p.scaleLevel = 17
+    p.smooth = 5
+    p.cornerShift = 0.05
+    p.size = 150
+    p.thickness = 0.025
+    p.zScale = 0.5
+    p.borderLayers = 8
+    p.twoRing = true
+    p.rotation = SIMD4(0, -0.9999999984957032, 5.4850649339629963e-05, 0)
+    return p
+  }
+
+  static var koch: SurfaceParams {
+    var p = SurfaceParams(type: .koch, level: 8)
+    p.scaleLevel = 6
+    p.smooth = 5
+    p.borderLayers = 8
+    p.thickness = 0.01
+    p.rearrange = (80, 39)
+    p.twoRing = true
+    return p
+  }
+
+  static func gosper(level: Int, rotation: SIMD4<Double>, rearrange: (Int, Int)?) -> SurfaceParams {
+    var p = SurfaceParams(type: .gosper, level: level)
+    p.scaleLevel = 4
+    p.smooth = 5
+    p.cornerShift = 0.01
+    p.thickness = 0.3
+    p.borderLayers = 8
+    p.twoRing = true
+    p.rotation = rotation
+    p.rearrange = rearrange
+    return p
+  }
+
+  static let gosperFrontRotation = SIMD4<Double>(-5.4497675157361205e-09, -0.61958769628079802, 0.78492744035194328,
+                                                 -5.7771780692661481e-09)
+  static let gosperBackRotation = SIMD4<Double>(4.9634164601974635e-09, -0.9374474864151201, -0.3481267157429479,
+                                                -1.0434993813479565e-08)
+  static let gosperSideRotation = SIMD4<Double>(0.88225156371353819, -0.40498582943483014, 0.019493838923558819,
+                                                0.23924599584114714)
+
+  static let gosperOrigin = SIMD3<Double>(-37.548031375625783, 174.33524984605464, 94.06447355517362)
+  static let gosperTarget = SIMD3<Double>(2.9977420980846889, -0.88814677571724876, 21.815315250732041)
+
+  public static let all: [PosterScene] = {
+    var scenes: [PosterScene] = []
+
+    // Dragon front: view 'front' raises origin and target by 5 and pulls back by .1
+    let dfO = SIMD3<Double>(-49.412825379531753, 208.92850880962186, 78.324132111435546 + 5)
+    let dfT = SIMD3<Double>(1.8198107879612146, -9.5738105894434717, 53.519032449873805 + 5)
+    let dragonCamera = Camera(origin: pullback(dfO, dfT, 0.1), target: dfT)
+    scenes.append(PosterScene(name: "dragon-front", surface: dragon, camera: dragonCamera, colorSeed: 194514,
+                              width: 8000, height: 6000, reference: "dragon-front.exr"))
+    scenes.append(PosterScene(name: "dragon-gold", surface: dragon, camera: dragonCamera, material: .gold,
+                              width: 8000, height: 6000, maxDepth: 20, reference: "dragon-gold"))
+
+    // Koch side: pull back by .2, then rotate about the target by -10 degrees around z
+    let kT = SIMD3<Double>(-6.5876712447798162, -17.224156513626859, 44.43756566063562)
+    var kO = pullback(SIMD3(0.22170089213766708, 123.93437270853076, 180.33272525228978), kT, 0.2)
+    let a = -10 * Double.pi / 180
+    let d = kO - kT
+    kO = kT + SIMD3(cos(a) * d.x - sin(a) * d.y, sin(a) * d.x + cos(a) * d.y, d.z)
+    scenes.append(PosterScene(name: "koch-side", surface: koch, camera: Camera(origin: kO, target: kT),
+                              colorSeed: 184853, width: 8000, height: 6000, reference: "koch-side.exr"))
+
+    // Gosper views
+    let front = gosper(level: 6, rotation: gosperFrontRotation, rearrange: (388, 494))
+    let back = gosper(level: 6, rotation: gosperBackRotation, rearrange: (388, 494))
+    let side = gosper(level: 5, rotation: gosperSideRotation, rearrange: nil)
+    let gO = pullback(gosperOrigin, gosperTarget, 0.2)
+    scenes.append(PosterScene(name: "gosper-front", surface: front, camera: Camera(origin: gO, target: gosperTarget),
+                              colorSeed: 184811, width: 4000, height: 3000, reference: "gosper-front.exr"))
+    var b = PosterScene(name: "gosper-back", surface: back, camera: Camera(origin: gO, target: gosperTarget),
+                        colorSeed: 184811, width: 4000, height: 3000, reference: "gosper-back.exr")
+    b.sunDirection = simd_normalize(simd_normalize(gO - gosperTarget) + SIMD3(0, 0, 0.25))
+    scenes.append(b)
+    let oT = SIMD3<Double>(4.2833936284253209, -10.03950863326339, 21.144571304972139)
+    let oO = pullback(SIMD3(-128.8615749233883, -80.825171896664514, 131.82615051315565), oT, 0.3)
+    scenes.append(PosterScene(name: "gosper-other", surface: front, camera: Camera(origin: oO, target: oT),
+                              colorSeed: 184811, width: 4000, height: 3000, reference: "gosper-other.exr"))
+    let sT = SIMD3<Double>(-1.8413109040436795, 8.757791108450121, 17.952745587243811)
+    let sO = pullback(SIMD3(106.14852758526946, 184.76928051872716, 86.739813112730673), sT, 0.2)
+    scenes.append(PosterScene(name: "gosper-side", surface: side, camera: Camera(origin: sO, target: sT),
+                              colorSeed: 184811, width: 4000, height: 3000, reference: "gosper-side"))
+    return scenes
+  }()
+
+  public static func named(_ name: String) -> PosterScene? { all.first { $0.name == name } }
+}

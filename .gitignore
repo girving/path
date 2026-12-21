@@ -1,0 +1,4 @@
+.build/
+.swiftpm/
+iOS/build/
+iOS/path.xcodeproj/
