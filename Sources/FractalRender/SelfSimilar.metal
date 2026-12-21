@@ -412,6 +412,7 @@ struct SSTrav {
   int level;
   int sp;     // 1 while traversing
   bool fresh; // the current node was just entered: test its own mesh
+  uint pend;  // Own mesh whose hardware query is parked (~0 if none), so a SIMD group can run them together
   float tmin;
   bool any, found;
   SSResult best;
@@ -474,7 +475,28 @@ inline void travBegin(constant Uniforms& U, Graph G, thread SSTrav& T, float3 o,
   T.best.t = tmax;
   T.o0 = o;
   T.d0 = d;
+  T.pend = ~0u;
   travRoot(U, G, T, 0);
+}
+
+// The parked hardware query of the current node's own mesh
+inline void travLeaf(constant Uniforms& U, Graph G, thread SSTrav& T, thread intersector<triangle_data>& isect) {
+  uint mesh = T.pend;
+  T.pend = ~0u;
+  isect.accept_any_intersection(T.any);
+  auto r = isect.intersect(ray(T.o, T.d, T.tmin, T.best.t), G.leafMesh[mesh].as);
+  if (r.type == intersection_type::triangle) {
+    T.found = true;
+    T.best.t = r.distance;
+    T.best.leafMesh = mesh;
+    T.best.prim = r.primitive_id;
+    T.best.bary = r.triangle_barycentric_coord;
+    T.best.scale = 1 / length(T.d);
+    float4 q = float4(0, 0, 0, 1);
+    for (int k = 0; k <= T.level; k++) q = qmul(q, travRecord(G, T, k).q);
+    T.best.q = q;
+    if (T.any) T.sp = 0;
+  }
 }
 
 inline void travStep(constant Uniforms& U, Graph G, thread SSTrav& T, thread SSCount& cnt,
@@ -491,6 +513,10 @@ inline void travStep(constant Uniforms& U, Graph G, thread SSTrav& T, thread SSC
       COUNT(nodes);
       if (own && T.cur.ownMesh != ~0u && slabInv(T.o, inv, T.cur.ownLo, T.cur.ownHi, T.tmin, T.best.t, te)) {
         COUNT(leaf);
+#ifdef SS_LEAFBATCH
+        T.pend = T.cur.ownMesh;
+        return;
+#endif
         isect.accept_any_intersection(T.any);
         auto r = isect.intersect(ray(T.o, T.d, T.tmin, T.best.t), G.leafMesh[T.cur.ownMesh].as);
         if (r.type == intersection_type::triangle) {
@@ -658,7 +684,14 @@ inline bool traceGraphCompact(constant Uniforms& U, Graph G, float3 o, float3 d,
   isect.assume_geometry_type(geometry_type::triangle);
   isect.force_opacity(forced_opacity::opaque);
   travBegin(U, G, T, o, d, tmin, tmax, any);
+#ifdef SS_LEAFBATCH
+  for (int guard = 0; T.sp > 0 && guard < 100000; guard++) {
+    if (T.pend != ~0u) travLeaf(U, G, T, isect);
+    else travStep(U, G, T, cnt, isect);
+  }
+#else
   for (int guard = 0; T.sp > 0 && guard < 100000; guard++) travStep(U, G, T, cnt, isect);
+#endif
   best = T.best;
   return T.found;
 }
@@ -1187,6 +1220,14 @@ kernel void pathTrace(constant Uniforms& U [[buffer(0)]],
 #endif
   if (gid.x >= U.size.x || gid.y >= U.size.y) return;
   uint pixelIndex = gid.y * U.size.x + gid.x;
+#ifdef SS_SCRAMBLE
+  // Experiment: scatter pixels across threads (a bijection mod the pixel count), so SIMD groups lose coherence
+  {
+    uint n = U.size.x * U.size.y;
+    pixelIndex = uint((ulong(pixelIndex) * 2654435761ul) % ulong(n));
+    gid = uint2(pixelIndex % U.size.x, pixelIndex / U.size.x);
+  }
+#endif
   uint2 pixel = gid + U.offset;
   float4 sum = 0;
 
@@ -1460,9 +1501,21 @@ kernel void pathTracePersistent(constant Uniforms& U [[buffer(0)]],
   for (uint guard = 0; guard < 100000000; guard++) {
     // Traverse until enough lanes have finished their ray to be worth refilling together
     for (;;) {
+#ifdef SS_LEAFBATCH
+      // Lanes with a parked hardware query wait until enough of the group has one, then all run together
+      bool parked = Q.pend != ~0u;
+      bool trav = Q.sp > 0 && !parked;
+      uint busy = simd_sum(trav ? 1u : 0u), want = simd_sum(parked ? 1u : 0u);
+      if (want > 0 && (want >= SS_LEAFBATCH || busy == 0)) {
+        if (parked) travLeaf(U, G, Q, isect);
+        continue;
+      }
+      uint ready = simd_sum(Q.sp == 0 && !exhausted ? 1u : 0u);
+#else
       bool trav = Q.sp > 0;
       uint busy = simd_sum(trav ? 1u : 0u);
       uint ready = simd_sum(!trav && !exhausted ? 1u : 0u);
+#endif
       if (busy == 0 || ready >= SS_REFILL) break;
 #ifdef SS_STATS
       if (simd_is_first()) atomic_fetch_add_explicit(&G.stats[5], 32u, memory_order_relaxed);
@@ -1663,6 +1716,9 @@ kernel void pathTracePersistent(constant Uniforms& U [[buffer(0)]],
         if (need && item < total) {
           uint s = item / pixels;
           pixelIndex = item - s * pixels;
+#ifdef SS_SCRAMBLE
+          pixelIndex = uint((ulong(pixelIndex) * 2654435761ul) % ulong(pixels));
+#endif
           uint2 pixel = uint2(pixelIndex % U.size.x, pixelIndex / U.size.x) + U.offset;
           uint sampleIndex = U.sampleStart + s;
           rng.state = hash(hash(pixel.x + hash(pixel.y + hash(U.seed))) ^ hash(sampleIndex * 0x9e3779b9u + 0x632be5abu));

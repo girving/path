@@ -157,8 +157,9 @@ func selfSimBench(_ opts: Options) throws {
         _ = tracer.traversalStats()
         _ = tracer.render(camera: sc.camera, width: w, height: h, samples: 1)
         let st = tracer.traversalStats()
-        portalDetail = String(format: ", per ray: nodes %.1f (p99 %d), child tests %.1f, pushes %.1f, leaf calls %.1f; SIMD efficiency %.0f%%, active lanes %.1f of 32",
-                              st.nodes, st.p99, st.tests, st.pushes, st.leaf, 100 * st.simdEfficiency, st.activeLanes)
+        portalDetail = String(format: ", per ray: nodes %.1f (p99 %d), child tests %.1f, pushes %.1f, leaf calls %.1f; SIMD efficiency %.0f%%, active lanes %.1f of 32; rays per sample %.2f",
+                              st.nodes, st.p99, st.tests, st.pushes, st.leaf, 100 * st.simdEfficiency, st.activeLanes,
+                              st.rays / Double(w * h))
       } else if kv["stats"] != nil {
         _ = tracer.portalStats()
         _ = tracer.render(camera: sc.camera, width: w, height: h, samples: 1)

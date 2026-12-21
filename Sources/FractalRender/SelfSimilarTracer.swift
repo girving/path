@@ -466,6 +466,9 @@ public final class SelfSimilarTracer: @unchecked Sendable {
         if ProcessInfo.processInfo.environment["SS_LITE"] != nil {
           precondition(fan <= 8 && childData.count < 1 << 24, "stackless traversal needs at most 8 children per node")
           macros["SS_LITE"] = NSNumber(value: 1)
+          if let b = ProcessInfo.processInfo.environment["SS_LEAFBATCH"].flatMap({ Int($0) }) {
+            macros["SS_LEAFBATCH"] = NSNumber(value: b)
+          }
           // Experiment: child boxes in threadgroup memory when they fit
           if ProcessInfo.processInfo.environment["SS_TGBOX"] != nil && persistent && childData.count * 32 <= 32768 {
             macros["SS_TGBOX"] = NSNumber(value: childData.count)
@@ -696,8 +699,8 @@ public final class SelfSimilarTracer: @unchecked Sendable {
   /// Shader traversal statistics since the last call (needs stats): per ray, nodes visited (mean, 99th
   /// percentile), child boxes tested, children pushed, leaf hardware calls
   public func traversalStats() -> (nodes: Double, p99: Int, tests: Double, pushes: Double, leaf: Double,
-                                   simdEfficiency: Double, activeLanes: Double) {
-    guard let b = statsBuffer else { return (0, 0, 0, 0, 0, 0, 0) }
+                                   simdEfficiency: Double, activeLanes: Double, rays: Double) {
+    guard let b = statsBuffer else { return (0, 0, 0, 0, 0, 0, 0, 0) }
     let p = b.contents().bindMemory(to: UInt32.self, capacity: 256)
     let rays = max(1, Double(p[0]))
     var acc = 0.0, p99 = 0
@@ -706,7 +709,7 @@ public final class SelfSimilarTracer: @unchecked Sendable {
       if acc >= 0.99 * rays { p99 = 4 * i; break }
     }
     let r = (Double(p[1]) / rays, p99, Double(p[2]) / rays, Double(p[3]) / rays, Double(p[4]) / rays,
-             Double(p[1]) / max(1, Double(p[5])), Double(p[6]) / max(1, Double(p[7])))
+             Double(p[1]) / max(1, Double(p[5])), Double(p[6]) / max(1, Double(p[7])), rays)
     memset(b.contents(), 0, 4 * 256)
     return r
   }
