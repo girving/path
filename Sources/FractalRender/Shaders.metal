@@ -1,6 +1,12 @@
-// Path tracer matching Mitsuba 0.4's 'path' integrator on the poster scenes: instanced triangle meshes with
-// smooth vertex normals, a plastic ground plane, sky environment map plus directional sun, MIS with the power
-// heuristic, Russian roulette from depth 5, and a Gaussian reconstruction filter (stddev 0.5 pixels).
+// Path tracer converging to Mitsuba 0.4's 'path' integrator on the poster scenes: instanced triangle meshes with
+// smooth vertex normals, a plastic ground plane, sky environment map plus directional sun, Russian roulette from
+// depth 5, and a Gaussian reconstruction filter (stddev 0.5 pixels).
+//
+// Unlike Mitsuba, the sky gets no next-event estimation: BSDF sampling alone finds it. The sky is smooth, and a
+// cosine sampled direction serves twice, finding the sky when it escapes and continuing the path when it hits,
+// so its estimate of all incident light has much less variance than its sky and surface parts separately would.
+// Sky light sampling with MIS, even proportional to sky times cosine, took weight from that combined estimate
+// and measured no better per sample, while its extra shadow ray cost a third of the render time.
 
 #include <metal_stdlib>
 #include <metal_raytracing>
@@ -256,21 +262,72 @@ BoxHit quarticIntersection(float3 o [[origin]], float3 d [[direction]], float tm
 typedef intersection_function_table<triangle_data, instancing, world_space_data> PatchTable;
 
 // MARK: Random numbers
+//
+// Quasi-Monte Carlo: each pixel draws its samples from its own randomization of the Sobol sequence, padded in
+// 2D (as pbrt-v4's PaddedSobolSampler). Every 2D sample of a path (pixel filter, sky light, BSDF, ...) has its
+// own dimension slot, and each slot takes the first two Sobol dimensions, a (0,2)-sequence, at a shuffled index,
+// then Owen scrambles them. Owen scrambling keeps the net structure, so any 2^m consecutive samples of one slot
+// stratify the unit square in every elementary interval of area 2^-m, while each point is still uniformly
+// distributed, so estimates stay unbiased. The per slot shuffle decorrelates slots from each other. Scrambling
+// and shuffling use the hash based nested uniform scramble of Burley, "Practical Hash-based Owen Scrambling"
+// (JCGT 2020), with Vegdahl's improved Laine-Karras hash.
 
 inline uint hash(uint x) {
   x ^= x >> 16; x *= 0x7feb352d; x ^= x >> 15; x *= 0x846ca68b; x ^= x >> 16;
   return x;
 }
 
-struct Rng {
-  uint state;
-  float next() {
-    state = state * 747796405u + 2891336453u;
-    uint w = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
-    w = (w >> 22u) ^ w;
-    return float(w >> 8) * (1.0f / 16777216.0f);
+// Owen scramble of the bits of x from the most significant down: each bit flips by a hash of the bits above it
+inline uint owenScramble(uint x, uint seed) {
+  x = reverse_bits(x);
+  x ^= x * 0x3d20adeau;
+  x += seed;
+  x *= (seed >> 16) | 1u;
+  x ^= x * 0x05526c56u;
+  x ^= x * 0x53a22864u;
+  return reverse_bits(x);
+}
+
+// Second Sobol dimension (the first is the bit reversal of the index): generator matrix is Pascal's triangle
+// mod 2. Both matrices are upper triangular, so index bits above m only touch output bits below 2^-m, which is
+// why shuffling the index with an Owen scramble (which changes high bits) keeps every 2^m block stratified.
+inline uint sobol1(uint i) {
+  uint x = 0;
+  for (uint v = 1u << 31; i; i >>= 1, v ^= v >> 1) {
+    if (i & 1) x ^= v;
+  }
+  return x;
+}
+
+inline float unitFloat(uint x) { return float(x >> 8) * (1.0f / 16777216.0f); }
+
+struct Sampler {
+  uint index;  // Sample index within the pixel
+  uint seed;   // Pixel randomization
+
+  float2 get2D(uint slot) {
+    uint s = hash(seed ^ hash(slot + 0x2545f491u));
+    uint i = owenScramble(index, s);
+    return float2(unitFloat(owenScramble(reverse_bits(i), hash(s ^ 0x68e31da4u))),
+                  unitFloat(owenScramble(sobol1(i), hash(s ^ 0xb5297a4du))));
+  }
+
+  // The first coordinate of get2D: a scrambled van der Corput sequence
+  float get1D(uint slot) {
+    uint s = hash(seed ^ hash(slot + 0x2545f491u));
+    return unitFloat(owenScramble(reverse_bits(owenScramble(index, s)), hash(s ^ 0x68e31da4u)));
   }
 };
+
+// Dimension slots: 0 is the pixel filter, then a fixed set per bounce, so that each slot always serves the same
+// decision whatever the path did before
+enum BounceSlot : uint {
+  slotBsdf,      // BSDF direction (2D)
+  slotLobe,      // Ground: specular or diffuse (1D)
+  slotRoulette,  // Russian roulette (1D)
+  slotsPerBounce
+};
+inline uint bounceSlot(uint depth, BounceSlot slot) { return 1 + (depth - 1) * slotsPerBounce + slot; }
 
 // MARK: Sampling helpers
 
@@ -286,11 +343,6 @@ inline float3x3 frameFromNormal(float3 n) {
 inline float3 cosineHemisphere(float2 u) {
   float r = sqrt(u.x), phi = 2 * M_PI_F * u.y;
   return float3(r * cos(phi), r * sin(phi), sqrt(max(0.0f, 1 - u.x)));
-}
-
-inline float powerHeuristic(float a, float b) {
-  a *= a; b *= b;
-  return a / (a + b);
 }
 
 // Mitsuba's fresnelDielectricExt
@@ -338,38 +390,6 @@ inline float3 envLookup(constant Uniforms& U, device const float4* env, float3 d
   float3 a = mix(env[ya * w + xa].xyz, env[ya * w + xb].xyz, tx);
   float3 b = mix(env[yb * w + xa].xyz, env[yb * w + xb].xyz, tx);
   return mix(a, b, ty);
-}
-
-// Pdf (solid angle) of sampling direction d from the piecewise constant texel distribution
-inline float envPdf(constant Uniforms& U, device const float* pdfTable, float3 d) {
-  float2 uv = envUV(d);
-  int x = min(int(uv.x * U.envWidth), int(U.envWidth) - 1);
-  int y = min(int(uv.y * U.envHeight), int(U.envHeight) - 1);
-  float sinTheta = sqrt(max(1e-12f, 1 - d.z * d.z));
-  return pdfTable[y * U.envWidth + x] / sinTheta;
-}
-
-inline uint upperBound(device const float* cdf, uint n, float u) {
-  // First index i in [0,n) with cdf[i+1] > u, for cdf of length n+1
-  uint lo = 0, hi = n;
-  while (lo < hi) {
-    uint mid = (lo + hi) / 2;
-    if (cdf[mid + 1] <= u) lo = mid + 1; else hi = mid;
-  }
-  return min(lo, n - 1);
-}
-
-inline float3 envSample(constant Uniforms& U, device const float* marginal, device const float* conditional,
-                        float2 u, thread float2& texel) {
-  uint w = U.envWidth, h = U.envHeight;
-  uint y = upperBound(marginal, h, u.x);
-  float dy = (u.x - marginal[y]) / max(1e-12f, marginal[y + 1] - marginal[y]);
-  device const float* row = conditional + y * (w + 1);
-  uint x = upperBound(row, w, u.y);
-  float dx = (u.y - row[x]) / max(1e-12f, row[x + 1] - row[x]);
-  texel = float2(x, y);
-  float phi = (x + dx) / w * 2 * M_PI_F, theta = (y + dy) / h * M_PI_F;
-  return float3(sin(phi) * sin(theta), cos(phi) * sin(theta), cos(theta));
 }
 
 // MARK: Scene intersection
@@ -490,7 +510,12 @@ inline bool occluded(constant Uniforms& U, instance_acceleration_structure accel
   auto result = analytic ? isect.intersect(r, accel, 0xff, table, payload) : isect.intersect(r, accel, 0xff);
 #endif
   if (result.type != intersection_type::none) return true;
-  return (U.flags & 1) && d.z < 0 && o.z > 0;
+  // The ground disk, exactly as traceScene sees it: nearly horizontal rays pass beyond its edge to the sky below
+  // the horizon, so shadow rays must not treat it as infinite
+  if (!(U.flags & 1) || d.z >= 0 || o.z <= 0) return false;
+  float t = -o.z / d.z;
+  float2 p = o.xy + t * d.xy;
+  return t > tmin && dot(p, p) < 1e10f;
 }
 
 // MARK: Integrator
@@ -502,9 +527,6 @@ kernel void pathTrace(constant Uniforms& U [[buffer(0)]],
                       device const uint* indices [[buffer(4)]],
                       device const RepInfo* reps [[buffer(5)]],
                       device const float4* env [[buffer(6)]],
-                      device const float* envMarginal [[buffer(7)]],
-                      device const float* envConditional [[buffer(8)]],
-                      device const float* envPdfTable [[buffer(9)]],
                       device const float* filterTable [[buffer(10)]],
                       device float4* accum [[buffer(11)]],
                       device float4* gbuffer [[buffer(12)]],
@@ -518,12 +540,12 @@ kernel void pathTrace(constant Uniforms& U [[buffer(0)]],
 
   for (uint s = 0; s < U.samples; s++) {
     uint sampleIndex = U.sampleStart + s;
-    Rng rng;
-    rng.state = hash(hash(pixel.x + hash(pixel.y + hash(U.seed))) ^ hash(sampleIndex * 0x9e3779b9u + 0x632be5abu));
+    Sampler sampler = {sampleIndex, hash(pixel.x + hash(pixel.y + hash(U.seed)))};
 
     // Gaussian filter: importance sample the pixel offset from the tabulated inverse CDF
-    float fx = filterTable[min(uint(rng.next() * 1024), 1023u)];
-    float fy = filterTable[min(uint(rng.next() * 1024), 1023u)];
+    float2 uf = sampler.get2D(0);
+    float fx = filterTable[min(uint(uf.x * 1024), 1023u)];
+    float fy = filterTable[min(uint(uf.y * 1024), 1023u)];
     // Temporal antialiasing jitters the whole camera per frame instead (flag 4), keeping the first sample
     // and the G-buffer on one ray
     bool shared = (U.flags & 4) && s == 0;
@@ -538,8 +560,6 @@ kernel void pathTrace(constant Uniforms& U [[buffer(0)]],
 
     float3 L = 0, T = 1;
     float alpha = 0;
-    bool specular = true;  // Previous bounce was a delta (or camera)
-    float bsdfPdf = 0;
     float tmin = 0.1f;  // Mitsuba nearClip
     // G-buffer for denoising: (shading normal, view depth), (albedo, kind: 0 sky, 1 fractal, 2 ground)
     // It comes from the ray through the pixel center, or with shared jitter from the first sample's ray, so
@@ -578,9 +598,7 @@ kernel void pathTrace(constant Uniforms& U [[buffer(0)]],
     for (uint depth = 1;; depth++) {
       Hit h = traceScene(U, accel, o, d, tmin, positions, normals, indices, reps, patches, table);
       if (!h.hit) {
-        float3 Le = envLookup(U, env, d);
-        if (specular) L += T * Le;
-        else L += T * Le * powerHeuristic(bsdfPdf, envPdf(U, envPdfTable, d));
+        L += T * envLookup(U, env, d);
         break;
       }
       if (depth == 1) alpha = 1;
@@ -603,9 +621,8 @@ kernel void pathTrace(constant Uniforms& U [[buffer(0)]],
       }
 
       float sideEps = h.eps;
-      // Emitter sampling (diffuse components only)
+      // Sun sampling (diffuse components only): a directional light, delta in direction
       if (!gold) {
-        // Sun: directional light, delta in direction so no MIS
         float3 wo = U.sunDir.xyz;
         float cosO = dot(ns, wo);
         if (cosO > 0) {
@@ -616,23 +633,6 @@ kernel void pathTrace(constant Uniforms& U [[buffer(0)]],
             L += T * f * U.sunIrradiance.xyz;
           }
         }
-        // Sky
-        float2 texel;
-        float3 we = envSample(U, envMarginal, envConditional, float2(rng.next(), rng.next()), texel);
-        float cosE = dot(ns, we);
-        if (cosE > 0) {
-          float lightPdf = envPdf(U, envPdfTable, we);
-          float3 off = h.ng * (dot(h.ng, we) > 0 ? sideEps : -sideEps);
-          if (lightPdf > 0 && !occluded(U, accel, h.p + off, we, sideEps, table)) {
-            float3 f = diffuse * (cosE / M_PI_F);
-            float pdfB = cosE / M_PI_F;
-            if (h.ground) {
-              f *= (1 - Fi) * (1 - fresnelDielectric(cosE, U.plasticEta)) / (U.plasticEta * U.plasticEta);
-              pdfB *= 1 - probSpecular;
-            }
-            L += T * f * envLookup(U, env, we) / lightPdf * powerHeuristic(lightPdf, pdfB);
-          }
-        }
       }
 
       // BSDF sampling
@@ -640,31 +640,23 @@ kernel void pathTrace(constant Uniforms& U [[buffer(0)]],
       if (gold) {
         wo = 2 * cosI * ns - wi;
         T *= fresnelConductor(cosI, U.goldEta.xyz, U.goldK.xyz);
-        specular = true;
-      } else if (h.ground && rng.next() < probSpecular) {
+      } else if (h.ground && sampler.get1D(bounceSlot(depth, slotLobe)) < probSpecular) {
         wo = float3(-wi.x, -wi.y, wi.z);
         // Fi / probSpecular, with specular reflectance 1
         T *= Fi / probSpecular;
-        specular = true;
       } else {
-        float3 local = cosineHemisphere(float2(rng.next(), rng.next()));
+        float3 local = cosineHemisphere(sampler.get2D(bounceSlot(depth, slotBsdf)));
         wo = F * local;
         float cosO = local.z;
         if (cosO <= 0) break;
-        if (h.ground) {
-          T *= diffuse * ((1 - Fi) * (1 - fresnelDielectric(cosO, U.plasticEta)) / (U.plasticEta * U.plasticEta) / (1 - probSpecular));
-          bsdfPdf = (1 - probSpecular) * cosO / M_PI_F;
-        } else {
-          T *= diffuse;
-          bsdfPdf = cosO / M_PI_F;
-        }
-        specular = false;
+        T *= diffuse;
+        if (h.ground) T *= (1 - Fi) * (1 - fresnelDielectric(cosO, U.plasticEta)) / (U.plasticEta * U.plasticEta) / (1 - probSpecular);
       }
 
       // Russian roulette, as Mitsuba (rrDepth 5)
       if (depth >= 5) {
         float q = min(max(T.x, max(T.y, T.z)), 0.95f);
-        if (rng.next() >= q) break;
+        if (sampler.get1D(bounceSlot(depth, slotRoulette)) >= q) break;
         T /= q;
       }
 

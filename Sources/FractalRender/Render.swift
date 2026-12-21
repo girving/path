@@ -1,5 +1,5 @@
 // Metal scene setup: one primitive acceleration structure per representative, one instance acceleration
-// structure with every patch, the sky distribution, and progressive accumulation
+// structure with every patch, the sky, and progressive accumulation
 
 import Foundation
 import Metal
@@ -137,9 +137,6 @@ public final class Renderer: @unchecked Sendable {
   var primitiveAS: [MTLAccelerationStructure] = []
   var instanceAS: MTLAccelerationStructure!
   var env: MTLBuffer!
-  var envMarginal: MTLBuffer!
-  var envConditional: MTLBuffer!
-  var envPdf: MTLBuffer!
   let filterTable: MTLBuffer
   var envSize = (0, 0)
   public var settings: RenderSettings
@@ -461,41 +458,16 @@ public final class Renderer: @unchecked Sendable {
     log("  nested: \(nodes.count) nodes, \(chunk) levels per node")
   }
 
-  /// Bake the sky and its sampling distribution, and the sun
+  /// Bake the sky and the sun
   public func updateLighting() {
     let s = settings.sunSky
     let (w, h, texels) = s.environmentMap()
     envSize = (w, h)
-    var data = [SIMD4<Float>](), weights = [Double]()
-    for y in 0..<h {
-      let sinTheta = sin((Double(y) + 0.5) * .pi / Double(h))
-      for x in 0..<w {
-        let t = texels[y * w + x] * settings.skyTint
-        data.append(SIMD4(Float(t.x), Float(t.y), Float(t.z), 0))
-        let u = texels[y * w + x]  // Sampling ignores the tint, so a zero tint stays well defined
-        weights.append(max(0, 0.212671 * u.x + 0.715160 * u.y + 0.072169 * u.z) * sinTheta)
-      }
-    }
-    let total = weights.reduce(0, +)
-    var marginal: [Float] = [0], conditional: [Float] = [], pdf: [Float] = []
-    var acc = 0.0
-    for y in 0..<h {
-      let row = weights[(y * w)..<((y + 1) * w)]
-      let rowSum = row.reduce(0, +)
-      acc += rowSum
-      marginal.append(Float(acc / total))
-      var c = 0.0
-      conditional.append(0)
-      for v in row {
-        c += v
-        conditional.append(Float(rowSum > 0 ? c / rowSum : 0))
-      }
-      for v in row { pdf.append(Float(v / total * Double(w * h) / (2 * .pi * .pi))) }
+    let data = texels.map { t in
+      let c = t * settings.skyTint
+      return SIMD4(Float(c.x), Float(c.y), Float(c.z), 0)
     }
     env = device.makeBuffer(bytes: data, length: data.count * 16, options: .storageModeShared)!
-    envMarginal = device.makeBuffer(bytes: marginal, length: marginal.count * 4, options: .storageModeShared)!
-    envConditional = device.makeBuffer(bytes: conditional, length: conditional.count * 4, options: .storageModeShared)!
-    envPdf = device.makeBuffer(bytes: pdf, length: pdf.count * 4, options: .storageModeShared)!
 
     var u = Uniforms()
     let sun = s.sunLightDirection, irr = s.sunIrradiance * settings.sunTint
@@ -602,9 +574,6 @@ public final class Renderer: @unchecked Sendable {
     enc.setBuffer(indices, offset: 0, index: 4)
     enc.setBuffer(repInfo, offset: 0, index: 5)
     enc.setBuffer(env, offset: 0, index: 6)
-    enc.setBuffer(envMarginal, offset: 0, index: 7)
-    enc.setBuffer(envConditional, offset: 0, index: 8)
-    enc.setBuffer(envPdf, offset: 0, index: 9)
     enc.setBuffer(filterTable, offset: 0, index: 10)
     enc.setBuffer(acc.buffer, offset: 0, index: 11)
     enc.setBuffer(gbuffer?.buffer ?? dummyBuffer, offset: 0, index: 12)

@@ -2,9 +2,11 @@
 // view them interactively
 //
 //   fractal list
-//   fractal render <scene> [--width W --height H] [--spp N] [-o out.exr] [--png out.png]
+//   fractal render <scene> [--width W --height H | --scale S] [--spp N] [--seed N] [--max-depth D] [-o out.exr]
+//                          [--png out.png]
 //   fractal compare <scene> [--spp N]     render at the reference resolution and compare
 //   fractal noise <scene> [--spp N]       compare two independent renders, to measure the noise floor
+//   fractal error <ref.exr> <image.exr>...  and  fractal bias <a1> <a2> <b1> <b2>   (see Stats.swift)
 //   fractal geometry <scene> [level]
 //   fractal view [scene]
 
@@ -345,7 +347,10 @@ do {
     let s = scene(opts.positional.first)
     let scale = opts.double("scale") ?? 0.5
     let w = opts.int("width") ?? Int(Double(s.width) * scale), h = opts.int("height") ?? Int(Double(s.height) * scale)
-    let image = try render(s, width: w, height: h, spp: opts.int("spp") ?? 256)
+    var settings = RenderSettings(scene: s)
+    if let d = opts.int("max-depth") { settings.maxDepth = d }
+    let image = try render(s, width: w, height: h, spp: opts.int("spp") ?? 256, settings: settings,
+                           seed: UInt32(opts.int("seed") ?? 0))
     let out = opts.flags["o"] ?? "\(s.name).exr"
     try image.writeEXRFile(URL(fileURLWithPath: out))
     try image.tonemapped(key: Float(opts.double("key") ?? 0.3)).writePNG(URL(fileURLWithPath: opts.flags["png"] ?? out.replacingOccurrences(of: ".exr", with: ".png")))
@@ -498,6 +503,12 @@ do {
       result.append(String(format: "%@: sun %.5f sky %.5f", ["r", "g", "b"][c], x, y))
     }
     print("\(s.name): " + result.joined(separator: ", "))
+
+  case "error":
+    try errorCommand(opts.positional)
+
+  case "bias":
+    try biasCommand(opts.positional, block: opts.int("block") ?? 16, png: opts.flags["png"])
 
   case "view":
     runViewer(initial: opts.positional.first)
