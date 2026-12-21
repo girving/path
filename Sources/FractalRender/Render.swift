@@ -161,6 +161,20 @@ public final class Renderer: @unchecked Sendable {
   var uniformsBase = Uniforms()
   public let surface: Surface
 
+  /// Compiled shader libraries, by preprocessor macros: compiling from source takes a noticeable fraction of a
+  /// second, and every renderer (one per viewer tab, scene or test) uses the same source
+  nonisolated(unsafe) static var libraries: [String: MTLLibrary] = [:]
+  static let librariesLock = NSLock()
+  static func library(_ device: MTLDevice, source: String, options: MTLCompileOptions) throws -> MTLLibrary {
+    let key = (options.preprocessorMacros ?? [:]).map { "\($0.key)=\($0.value)" }.sorted().joined(separator: ",")
+    librariesLock.lock()
+    defer { librariesLock.unlock() }
+    if let l = libraries[key], l.device === device { return l }
+    let l = try device.makeLibrary(source: source, options: options)
+    libraries[key] = l
+    return l
+  }
+
   public init(surface: Surface, settings: RenderSettings) throws {
     guard let device = MTLCreateSystemDefaultDevice() else { throw RenderError("no Metal device") }
     precondition(device.supportsRaytracing)
@@ -182,7 +196,7 @@ public final class Renderer: @unchecked Sendable {
       let chunk = Renderer.nestedChunk(branching: nested.branching)
       options.preprocessorMacros = ["NESTED_LEVELS": NSNumber(value: (nested.levels + chunk - 1) / chunk + 2)]
     }
-    let library = try device.makeLibrary(source: source, options: options)
+    let library = try Renderer.library(device, source: source, options: options)
     let isAnalytic = surface.reps.contains { $0.patches != nil || $0.sphere }
     analytic = isAnalytic
     let constants = MTLFunctionConstantValues()

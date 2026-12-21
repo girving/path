@@ -16,8 +16,13 @@ github.com/girving/poster nearly pixel for pixel. See README.md for usage.
 
 ## Design rules
 
-- Path tracing is the only render mode. Changes to sampling must stay unbiased: check converged means against
-  the current renderer and `fractal compare` against the Mitsuba renders.
+- Path tracing is the only render mode. Changes to sampling must stay unbiased.
+- Verification is `swift test -c release` and CI (`.github/workflows/build.yml`, named `build`): the render
+  regression test compares six small frames (the posters at reduced depth, and the ruby sphere flake) against
+  `Tests/FractalTests/References/` in about a tenth of a second. Don't run routine `fractal compare` checks
+  against the Mitsuba posters; keep those for deliberate accuracy work. After an intended change to the
+  images, regenerate the references (`UPDATE_REFERENCES=1 swift test -c release --filter RenderTests`), look at
+  them, and say so in the commit.
 - Prefer clean designs and quality over raw speed, then make the chosen design as fast as possible.
 - The camera is a quaternion. Drags keep the grabbed point under the finger.
 - SVG output (planned) is a pure image postprocess that knows nothing about geometry. An edge-respecting
@@ -26,8 +31,9 @@ github.com/girving/poster nearly pixel for pixel. See README.md for usage.
 
 ## Commands
 
-- `swift build -c release`, `swift test`
+- `swift build -c release`, `swift test -c release` (release so geometry is quick; testing stays enabled)
 - `.build/release/fractal compare <scene>`: render and compare with the poster render (MAE in 8-bit units).
+- `.build/release/fractal sphereflake`: the ruby sphere flake (`--levels`, `--width`, `--height`, `--spp`).
 - `.build/release/fractal selfsim-bench <scene> --configs "flat;sw:K=1,b=parent" --levels 19`: time and check
   the deep-level tracer against flat instancing. `SS_*` environment variables switch experimental variants
   (see `SelfSimilarTracer.swift`).

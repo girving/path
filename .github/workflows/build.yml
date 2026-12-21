@@ -1,0 +1,42 @@
+name: build
+on: [push, pull_request, workflow_dispatch]
+
+jobs:
+  build:
+    # The package targets macOS 27 and iOS 27, so it needs the Xcode 27 SDKs. GitHub's Xcode 27 image runs on
+    # macOS 27 on Apple silicon, under its own label rather than macos-NN.
+    runs-on: xcode-27
+    defaults:
+      run:
+        # Explicit bash adds -o pipefail, so a failing command piped into grep or tail still fails the step
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+      - name: Report toolchain and GPU
+        # Hosted Mac runners are virtual machines with a paravirtualized GPU. Whether it offers Metal ray
+        # tracing decides if the render regression tests run or skip, so log what we got.
+        run: |
+          xcodebuild -version
+          swift --version
+          system_profiler SPDisplaysDataType | sed -n '1,20p'
+      - name: Build (release)
+        run: swift build -c release
+      - name: Geometry smoke test
+        # Builds a poster surface end to end on the CPU (L-system, branching mesh, patch classification, rule
+        # learning, Loop subdivision, thickening), which needs no GPU.
+        run: .build/release/fractal geometry gosper-side | tail -3
+      - name: Test (unit + render regression)
+        # Release mode so that geometry is quick; swift test enables testability for @testable imports. The
+        # render tests (Tests/FractalTests/RenderTests.swift) compare six small frames against committed
+        # references in about a tenth of a second, and skip themselves where Metal ray tracing is missing.
+        run: swift test -c release
+      - name: Build the iOS app (unsigned)
+        # The iPhone app shares the viewer library; build it for a generic device without signing, so iOS-only
+        # breakage shows up here rather than at install time.
+        run: |
+          brew install xcodegen
+          cd iOS
+          xcodegen generate --quiet
+          xcodebuild -project path.xcodeproj -scheme path -configuration Release \
+              -destination generic/platform=iOS -derivedDataPath build \
+              CODE_SIGNING_ALLOWED=NO build | grep -E "error:|BUILD (SUCCEEDED|FAILED)"
