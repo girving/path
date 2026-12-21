@@ -88,6 +88,11 @@ struct SSChildData {
   var t: (Float, Float, Float), s: Float
   var center: (Float, Float, Float), radius: Float
   var rep: UInt32, hi: (Float, Float, Float) = (0, 0, 0)
+  // The child's own node, inlined so traversal needs no further lookups: its state when the parent is exact, or
+  // capped when the parent is capped (valid unless the child falls below the cap); .max when unknown
+  var state: UInt32 = .max, childOffset: UInt32 = 0, childCount: UInt32 = 0, ownMesh: UInt32 = .max
+  var ownLo: (Float, Float, Float) = (0, 0, 0), pad0: Float = 0
+  var ownHi: (Float, Float, Float) = (0, 0, 0), pad1: Float = 0
 }
 
 private func f3(_ v: SIMD3<Double>) -> (Float, Float, Float) { (Float(v.x), Float(v.y), Float(v.z)) }
@@ -329,6 +334,14 @@ public final class SelfSimilarTracer: @unchecked Sendable {
       let cap = t.capRem
       for s in t.states {
         let capped = s.rem == cap
+        // A child's state: exact below the cap, and capped under a capped parent (which the shader only trusts
+        // when the child's depth is still at or beyond the cap)
+        func childState(_ rep: Int32) -> UInt32 {
+          let m = capped ? cap : s.rem - K
+          guard m >= 0 else { return .max }
+          let i = t.index[Int(rep) * (cap + 1) + m]
+          return i >= 0 ? UInt32(i) : .max
+        }
         // Levels this state can sit at, to skip meshes that the top structure always covers
         let lowest = system.unbounded ? 1 << 40 : system.levels - 1 - s.rem
         var own = UInt32.max, blk = UInt32.max
@@ -369,6 +382,7 @@ public final class SelfSimilarTracer: @unchecked Sendable {
             var c = childRecord(ch.rep, ch.transform, center: .zero, radius: 0)
             c.center = f3(lo - pad)
             c.hi = f3(hi + pad)
+            c.state = childState(ch.rep)
             childData.append(c)
             continue
           }
@@ -387,10 +401,29 @@ public final class SelfSimilarTracer: @unchecked Sendable {
               }
             }
           }
-          childData.append(childRecord(ch.rep, ch.transform, center: center, radius: radius))
+          var c = childRecord(ch.rep, ch.transform, center: center, radius: radius)
+          c.state = childState(ch.rep)
+          childData.append(c)
         }
       }
-      for r in t.roots { rootData.append(childRecord(r.rep, system.ground * r.transform, center: .zero, radius: 0)) }
+      for r in t.roots {
+        var c = childRecord(r.rep, system.ground * r.transform, center: .zero, radius: 0)
+        let i = t.index[Int(r.rep) * (cap + 1) + min(system.rootRem, cap)]
+        if i >= 0 { c.state = UInt32(i) }
+        rootData.append(c)
+      }
+      // Inline each record's node
+      func inline(_ c: inout SSChildData) {
+        guard c.state != .max else { return }
+        let n = nodeData[Int(c.state)]
+        c.childOffset = n.childOffset
+        c.childCount = n.childCount
+        c.ownMesh = n.ownMesh
+        c.ownLo = n.ownLo
+        c.ownHi = n.ownHi
+      }
+      for i in childData.indices { inline(&childData[i]) }
+      for i in rootData.indices { inline(&rootData[i]) }
       // Top levels as patch instances
       if top > 0 {
         for r in t.roots {
@@ -443,6 +476,10 @@ public final class SelfSimilarTracer: @unchecked Sendable {
         if ProcessInfo.processInfo.environment["SS_LITE"] != nil {
           precondition(fan <= 8 && childData.count < 1 << 24, "stackless traversal needs at most 8 children per node")
           macros["SS_LITE"] = NSNumber(value: 1)
+          // Experiment: child boxes in threadgroup memory when they fit
+          if ProcessInfo.processInfo.environment["SS_TGBOX"] != nil && persistent && childData.count * 32 <= 32768 {
+            macros["SS_TGBOX"] = NSNumber(value: childData.count)
+          }
         }
         macros["SS_FRAMES"] = NSNumber(value: min(64, depth + 2))
       }
@@ -819,7 +856,7 @@ public final class SelfSimilarTracer: @unchecked Sendable {
         enc.setBuffer(workCounters, offset: slot, index: 22)
         let threads = ProcessInfo.processInfo.environment["SS_THREADS"].flatMap { Int($0) } ?? 65536
         enc.dispatchThreads(MTLSize(width: threads, height: 1, depth: 1),
-                            threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
+                            threadsPerThreadgroup: MTLSize(width: ProcessInfo.processInfo.environment["SS_TGSIZE"].flatMap { Int($0) } ?? 64, height: 1, depth: 1))
       } else {
         enc.dispatchThreads(MTLSize(width: width, height: height, depth: 1),
                             threadsPerThreadgroup: MTLSize(width: 8, height: 8, depth: 1))

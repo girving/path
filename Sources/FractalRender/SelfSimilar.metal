@@ -273,6 +273,10 @@ struct SSChild {
   packed_float3 center; float radius;  // Subtree sphere in the parent's frame
   uint rep;
   packed_float3 hi;       // Portals: the child's box in its frame is (center, hi)
+  // The child's own node, inlined (see SSChildData): exact unless the parent is capped and the child is not
+  uint state, childOffset, childCount, ownMesh;
+  packed_float3 ownLo; float pad0;
+  packed_float3 ownHi; float pad1;
 };
 
 // The whole subtree of a state as one sample: second moment of its area-weighted normals (for the mean normal
@@ -303,6 +307,9 @@ struct Graph {
 #endif
 #if defined(SS_PORTAL) || defined(SS_STATS)
   device atomic_uint* stats;
+#endif
+#ifdef SS_TGBOX
+  threadgroup const float4* box;  // Experiment: child boxes (lo, hi) in threadgroup memory
 #endif
 };
 
@@ -392,8 +399,15 @@ struct SSSmall {
 // are done (high 8 bits). Going up applies the child's transform forward; going down takes the nearest child not
 // yet done whose box the ray enters before the best hit. Rounding in recomputed frames can only reorder siblings:
 // the done masks guarantee each is visited once. Hit distances are unchanged by similarities, so hits are exact.
+// The current node's data, carried in registers
+struct SSCur {
+  uint childOffset, childCount, ownMesh;
+  float3 ownLo, ownHi;
+};
+
 struct SSTrav {
   uint path[SS_FRAMES];
+  SSCur cur;
   float3 o0, d0, o, d;
   int level;
   int sp;     // 1 while traversing
@@ -407,6 +421,29 @@ inline device const SSChild& travRecord(Graph G, thread SSTrav& T, int l) {
   uint i = T.path[l] & 0xffffffu;
   return l == 0 ? G.roots[i] : G.children[i];
 }
+
+// A record's node: inlined, or looked up when the record was entered from a capped parent below the cap
+inline SSCur travNode(constant Uniforms& U, Graph G, device const SSChild& c, uint rem, bool exact) {
+  SSCur n;
+  if (exact && c.state != ~0u) {
+    n.childOffset = c.childOffset;
+    n.childCount = c.childCount;
+    n.ownMesh = c.ownMesh;
+    n.ownLo = float3(c.ownLo);
+    n.ownHi = float3(c.ownHi);
+  } else {
+    device const SSNode& m = G.nodes[G.index[c.rep * (U.capRem + 1) + min(rem, U.capRem)]];
+    n.childOffset = m.childOffset;
+    n.childCount = m.childCount;
+    n.ownMesh = m.ownMesh;
+    n.ownLo = float3(m.ownLo);
+    n.ownHi = float3(m.ownHi);
+  }
+  return n;
+}
+
+// Whether a record entered at depth rem from a parent at rem + K has the right inlined node
+inline bool travExact(constant Uniforms& U, uint rem) { return !(rem + U.unroll >= U.capRem && rem < U.capRem); }
 
 // Enter the first root from r on whose subtree box the ray hits; stop if none
 inline void travRoot(constant Uniforms& U, Graph G, thread SSTrav& T, uint r) {
@@ -422,6 +459,7 @@ inline void travRoot(constant Uniforms& U, Graph G, thread SSTrav& T, uint r) {
     T.d = dl;
     T.level = 0;
     T.path[0] = r;
+    T.cur = travNode(U, G, c, U.levels - 1, true);
     T.fresh = true;
     return;
   }
@@ -441,26 +479,24 @@ inline void travBegin(constant Uniforms& U, Graph G, thread SSTrav& T, float3 o,
 
 inline void travStep(constant Uniforms& U, Graph G, thread SSTrav& T, thread SSCount& cnt,
                      thread intersector<triangle_data>& isect) {
-  const uint cap = U.capRem, K = U.unroll;
+  const uint K = U.unroll;
   for (int guard = 0; guard < 64; guard++) {
     int l = T.level;
-    device const SSChild& c = travRecord(G, T, l);
     uint rem = U.levels - 1 - uint(l) * K;
-    device const SSNode& n = G.nodes[G.index[c.rep * (cap + 1) + min(rem, cap)]];
     float3 inv = 1 / select(T.d, float3(1e-20f), abs(T.d) < 1e-20f);
     bool own = U.levels - 1 - rem >= U.top;
     float te;
     if (T.fresh) {
       T.fresh = false;
       COUNT(nodes);
-      if (own && n.ownMesh != ~0u && slabInv(T.o, inv, float3(n.ownLo), float3(n.ownHi), T.tmin, T.best.t, te)) {
+      if (own && T.cur.ownMesh != ~0u && slabInv(T.o, inv, T.cur.ownLo, T.cur.ownHi, T.tmin, T.best.t, te)) {
         COUNT(leaf);
         isect.accept_any_intersection(T.any);
-        auto r = isect.intersect(ray(T.o, T.d, T.tmin, T.best.t), G.leafMesh[n.ownMesh].as);
+        auto r = isect.intersect(ray(T.o, T.d, T.tmin, T.best.t), G.leafMesh[T.cur.ownMesh].as);
         if (r.type == intersection_type::triangle) {
           T.found = true;
           T.best.t = r.distance;
-          T.best.leafMesh = n.ownMesh;
+          T.best.leafMesh = T.cur.ownMesh;
           T.best.prim = r.primitive_id;
           T.best.bary = r.triangle_barycentric_coord;
           T.best.scale = 1 / length(T.d);
@@ -480,11 +516,17 @@ inline void travStep(constant Uniforms& U, Graph G, thread SSTrav& T, thread SSC
     float pickT = INFINITY;
     uint done = T.path[l] >> 24;
     if (descend) {
-      for (uint i = 0; i < n.childCount; i++) {
+      for (uint i = 0; i < T.cur.childCount; i++) {
         if (done & (1u << i)) continue;
-        device const SSChild& ch = G.children[n.childOffset + i];
         COUNT(tests);
-        if (slabInv(T.o, inv, float3(ch.center), float3(ch.hi), T.tmin, T.best.t, te) && te < pickT) {
+#ifdef SS_TGBOX
+        uint bi = T.cur.childOffset + i;
+        float3 blo = G.box[bi].xyz, bhi = float3(G.box[bi].w, G.box[SS_TGBOX + bi].xy);
+#else
+        device const SSChild& ch = G.children[T.cur.childOffset + i];
+        float3 blo = float3(ch.center), bhi = float3(ch.hi);
+#endif
+        if (slabInv(T.o, inv, blo, bhi, T.tmin, T.best.t, te) && te < pickT) {
           pick = int(i);
           pickT = te;
         }
@@ -493,12 +535,13 @@ inline void travStep(constant Uniforms& U, Graph G, thread SSTrav& T, thread SSC
     if (pick >= 0) {
       COUNT(pushes);
       T.path[l] |= 1u << (24 + pick);
-      uint ci = n.childOffset + uint(pick);
+      uint ci = T.cur.childOffset + uint(pick);
       device const SSChild& ch = G.children[ci];
       T.o = qinv(ch.q, T.o - float3(ch.t)) / ch.s;
       T.d = qinv(ch.q, T.d) / ch.s;
       T.level = l + 1;
       T.path[l + 1] = ci;
+      T.cur = travNode(U, G, ch, rem - K, travExact(U, rem - K));
       T.fresh = true;
       return;
     }
@@ -507,9 +550,11 @@ inline void travStep(constant Uniforms& U, Graph G, thread SSTrav& T, thread SSC
       travRoot(U, G, T, (T.path[0] & 0xffffffu) + 1);
       return;
     }
+    device const SSChild& c = travRecord(G, T, l);
     T.o = c.s * qrot(c.q, T.o) + float3(c.t);
     T.d = c.s * qrot(c.q, T.d);
     T.level = l - 1;
+    T.cur = travNode(U, G, travRecord(G, T, l - 1), rem + K, l == 1 || travExact(U, rem + K));
   }
 }
 #else
@@ -1363,12 +1408,27 @@ kernel void pathTracePersistent(constant Uniforms& U [[buffer(0)]],
 #ifdef SS_STATS
                                 device atomic_uint* stats [[buffer(21)]],
 #endif
-                                device atomic_uint* work [[buffer(22)]]) {
+                                device atomic_uint* work [[buffer(22)]]
+#ifdef SS_TGBOX
+                                , uint tid [[thread_index_in_threadgroup]], uint tgSize [[threads_per_threadgroup]]
+#endif
+                                ) {
   Mesh M = {positions, normals, indices, triRep, colors, geom};
 #ifdef SS_STATS
   Graph G = {nodes, children, stateIndex, roots, leafMesh, surfels, stats};
 #else
   Graph G = {nodes, children, stateIndex, roots, leafMesh, surfels};
+#endif
+#ifdef SS_TGBOX
+  // Box i as (lo.xyz, hi.x) at i and (hi.yz, -, -) at SS_TGBOX + i: 24 bytes of the 32 used per child
+  threadgroup float4 box[2 * SS_TGBOX];
+  for (uint i = tid; i < SS_TGBOX; i += tgSize) {
+    device const SSChild& ch = children[i];
+    box[i] = float4(float3(ch.center), ch.hi[0]);
+    box[SS_TGBOX + i] = float4(ch.hi[1], ch.hi[2], 0, 0);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  G.box = box;
 #endif
   const uint pixels = U.size.x * U.size.y, total = pixels * U.samples;
 
