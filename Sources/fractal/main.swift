@@ -37,8 +37,17 @@ struct Options {
 // next to this one
 let repoRoot = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
   .deletingLastPathComponent()
-let posterRoot = ProcessInfo.processInfo.environment["POSTER_DIR"].map { URL(fileURLWithPath: $0) }
-  ?? repoRoot.deletingLastPathComponent().appendingPathComponent("poster")
+// (worktrees nest inside the main checkout, so look beside each enclosing directory)
+let posterRoot: URL = {
+  if let dir = ProcessInfo.processInfo.environment["POSTER_DIR"] { return URL(fileURLWithPath: dir) }
+  var dir = repoRoot
+  while dir.path != "/" {
+    let candidate = dir.deletingLastPathComponent().appendingPathComponent("poster")
+    if FileManager.default.fileExists(atPath: candidate.appendingPathComponent("renders").path) { return candidate }
+    dir = dir.deletingLastPathComponent()
+  }
+  return repoRoot.deletingLastPathComponent().appendingPathComponent("poster")
+}()
 let rendersDir = posterRoot.appendingPathComponent("renders")
 
 func scene(_ name: String?) -> PosterScene {
