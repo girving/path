@@ -198,6 +198,7 @@ public final class SelfSimilarTracer: @unchecked Sendable {
     u.pixelSpread = Float(pixelAngle)
     var macros: [String: NSObject] = [:]
     var nodeData: [SSNodeData] = [], childData: [SSChildData] = [], rootData: [SSChildData] = []
+    var boundOwnMeshes = false  // Replace own-mesh boxes by the bounds of the baked meshes
     var tables: SelfSimilarSystem.Tables? = nil
     var surfelData: [SIMD4<Float>] = [.zero, .zero, .zero]
     // Portals: instances of each state's structure (user ID, with the top bit for portals)
@@ -412,18 +413,7 @@ public final class SelfSimilarTracer: @unchecked Sendable {
         if i >= 0 { c.state = UInt32(i) }
         rootData.append(c)
       }
-      // Inline each record's node
-      func inline(_ c: inout SSChildData) {
-        guard c.state != .max else { return }
-        let n = nodeData[Int(c.state)]
-        c.childOffset = n.childOffset
-        c.childCount = n.childCount
-        c.ownMesh = n.ownMesh
-        c.ownLo = n.ownLo
-        c.ownHi = n.ownHi
-      }
-      for i in childData.indices { inline(&childData[i]) }
-      for i in rootData.indices { inline(&rootData[i]) }
+      boundOwnMeshes = !lod
       // Top levels as patch instances
       if top > 0 {
         for r in t.roots {
@@ -654,6 +644,35 @@ public final class SelfSimilarTracer: @unchecked Sendable {
     }
 
     if let t = tables {
+      // A node's own mesh (K levels of patches, or a leaf subtree) is much smaller than its subtree box, which
+      // bounded it before baking: rays that enter a loose box make a hardware query that misses
+      if boundOwnMeshes {
+        for i in nodeData.indices where nodeData[i].ownMesh != .max {
+          let m = baked[Int(entries[Int(nodeData[i].ownMesh)])]
+          guard m.positions.count >= 3 else { continue }
+          var lo = SIMD3<Float>(repeating: .infinity), hi = -lo
+          for v in stride(from: 0, to: m.positions.count, by: 3) {
+            let p = SIMD3(m.positions[v], m.positions[v + 1], m.positions[v + 2])
+            lo = simd_min(lo, p)
+            hi = simd_max(hi, p)
+          }
+          let pad = 1e-6 * simd_length(hi - lo)
+          nodeData[i].ownLo = (lo.x - pad, lo.y - pad, lo.z - pad)
+          nodeData[i].ownHi = (hi.x + pad, hi.y + pad, hi.z + pad)
+        }
+      }
+      // Inline each record's node
+      func inline(_ c: inout SSChildData) {
+        guard c.state != .max else { return }
+        let n = nodeData[Int(c.state)]
+        c.childOffset = n.childOffset
+        c.childCount = n.childCount
+        c.ownMesh = n.ownMesh
+        c.ownLo = n.ownLo
+        c.ownHi = n.ownHi
+      }
+      for i in childData.indices { inline(&childData[i]) }
+      for i in rootData.indices { inline(&rootData[i]) }
       nodes = make(nodeData)
       children = make(childData)
       stateIndex = make(t.index.map { UInt32(bitPattern: $0) })
@@ -814,10 +833,20 @@ public final class SelfSimilarTracer: @unchecked Sendable {
     let start = Date()
     var inFlight: [MTLCommandBuffer] = []
     var done = 0, batchIndex = 0
+    // Profiling: SS_CAPTURE=<file>.gputrace records the first batch for Xcode (run with METAL_CAPTURE_ENABLED=1)
+    let capturePath = ProcessInfo.processInfo.environment["SS_CAPTURE"]
     while done < samples {
       let n = min(perBatch, samples - done)
       u.sampleStart = UInt32(done)
       u.samples = UInt32(n)
+      let capturing = capturePath != nil && batchIndex == 0
+      if capturing, let capturePath {
+        let d = MTLCaptureDescriptor()
+        d.captureObject = queue
+        d.destination = .gpuTraceDocument
+        d.outputURL = URL(fileURLWithPath: capturePath)
+        do { try MTLCaptureManager.shared().startCapture(with: d) } catch { log("  capture failed: \(error)") }
+      }
       let cb = queue.makeCommandBuffer()!
       let enc = cb.makeComputeCommandEncoder()!
       enc.setComputePipelineState(pipeline)
@@ -864,6 +893,10 @@ public final class SelfSimilarTracer: @unchecked Sendable {
       batchIndex += 1
       enc.endEncoding()
       cb.commit()
+      if capturing {
+        cb.waitUntilCompleted()
+        MTLCaptureManager.shared().stopCapture()
+      }
       inFlight.append(cb)
       done += n
       if inFlight.count >= 3 { inFlight.removeFirst().waitUntilCompleted() }
