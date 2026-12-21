@@ -18,9 +18,23 @@ public struct RenderSettings: Sendable {
   // Gold (Au) complex index of refraction, converted to RGB as Mitsuba does for its Au.eta/k.spd data
   public var goldEta = SIMD3<Double>(0.1431189557, 0.3749570432, 1.4424785571)
   public var goldK = SIMD3<Double>(3.9831604247, 2.3857207478, 1.6032152899)
+  /// Ruby (corundum with chromium): index of refraction, and absorption per unit of a ball's radius inside (scale
+  /// invariant, so each ball of a sphere fractal has the same color; red passes)
+  public var rubyIOR = 1.77
+  public var rubySigma = SIMD3<Double>(0.12, 1.6, 1.1)
+  /// Angular radius of the sun disk seen in mirror reflections and refractions of ruby scenes, in degrees
+  public var sunRadius = 0.2655
   /// Per channel corrections fit against the Mitsuba renders (see `fractal calibrate`)
   public var sunTint = SIMD3<Double>(1, 1, 1)
   public var skyTint = SIMD3<Double>(1, 1, 1)
+
+  public init(camera: Camera, sunDirection: SIMD3<Double>, material: Material, maxDepth: Int) {
+    self.camera = camera
+    sunSky = SunSky(sunDirection: sunDirection)
+    self.material = material
+    colorSeed = 1
+    self.maxDepth = maxDepth
+  }
 
   public init(scene: PosterScene) {
     camera = scene.camera
@@ -56,13 +70,15 @@ struct Uniforms {
   var plasticSpecularWeight: Float = 0.5
   var flags: UInt32 = 1
   var jitter = SIMD2<Float>.zero
+  var rubySigma = SIMD4<Float>.zero  // xyz absorption per unit length, w index of refraction
+  var sunDisk = SIMD4<Float>.zero  // xyz radiance of the sun disk, w cosine of its angular radius
 }
 
 struct RepInfo {
   var vertexOffset: UInt32
   var indexOffset: UInt32
   var patchOffset: UInt32 = 0
-  var layers: UInt32 = 0  // 0 = triangles, 1 = single surface patches, 2 = thickened patches
+  var layers: UInt32 = 0  // 0 = triangles, 1 = single surface patches, 2 = thickened patches, 3 = unit sphere
   var color: SIMD4<Float>
 }
 
@@ -161,13 +177,13 @@ public final class Renderer: @unchecked Sendable {
     let options = MTLCompileOptions()
     options.mathMode = .fast
     if let nested = surface.nested {
-      precondition(!surface.reps.contains { $0.patches != nil }, "analytic patches don't support nested instancing")
+      precondition(!surface.reps.contains { $0.patches != nil || $0.sphere }, "analytic patches don't support nested instancing")
       // Instance levels: top, one per chunk of node levels, then the primitive level
       let chunk = Renderer.nestedChunk(branching: nested.branching)
       options.preprocessorMacros = ["NESTED_LEVELS": NSNumber(value: (nested.levels + chunk - 1) / chunk + 2)]
     }
     let library = try device.makeLibrary(source: source, options: options)
-    let isAnalytic = surface.reps.contains { $0.patches != nil }
+    let isAnalytic = surface.reps.contains { $0.patches != nil || $0.sphere }
     analytic = isAnalytic
     let constants = MTLFunctionConstantValues()
     var flag = isAnalytic
@@ -224,6 +240,14 @@ public final class Renderer: @unchecked Sendable {
           hi += SIMD3(repeating: grow)
           boxes += [Float(lo.x), Float(lo.y), Float(lo.z), Float(hi.x), Float(hi.y), Float(hi.z)]
         }
+      } else if rep.sphere {
+        // One box around the unit sphere; a placeholder patch keeps box and patch indices together
+        info.patchOffset = UInt32(patchData.count / 64)
+        info.layers = 3
+        offsets.append((-1 - patchData.count / 64, 0, 1))
+        patchData += [Float](repeating: 0, count: 64)
+        let r: Float = 1 + 1e-5
+        boxes += [-r, -r, -r, r, r, r]
       } else {
         for p in rep.positions { P += [Float(p.x), Float(p.y), Float(p.z)] }
         for n in rep.normals { N += [Float(n.x), Float(n.y), Float(n.z)] }
@@ -478,7 +502,11 @@ public final class Renderer: @unchecked Sendable {
     u.envWidth = UInt32(w)
     u.envHeight = UInt32(h)
     u.maxDepth = UInt32(settings.maxDepth)
-    u.material = settings.material == .gold ? 1 : 0
+    u.material = settings.material == .gold ? 1 : settings.material == .ruby ? 2 : 0
+    u.rubySigma = SIMD4(SIMD3<Float>(settings.rubySigma), Float(settings.rubyIOR))
+    let cosSun = cos(settings.sunRadius * .pi / 180)
+    let sunL = irr / (2 * .pi * (1 - cosSun))
+    u.sunDisk = SIMD4(Float(sunL.x), Float(sunL.y), Float(sunL.z), Float(cosSun))
     u.groundDiffuse = Float(settings.groundDiffuse)
     let eta = settings.plasticIntIOR / settings.plasticExtIOR
     u.plasticEta = Float(eta)

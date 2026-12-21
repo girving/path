@@ -38,13 +38,15 @@ struct Uniforms {
   float plasticSpecularWeight;
   uint flags;         // 1 = ground plane, 2 = write the G-buffer from the first sample, 4 = shared jitter
   float2 jitter;      // With flag 4, the first sample's offset from the pixel center, the same for every pixel
+  float4 rubySigma;   // Ruby (material 2): xyz absorption per unit of a ball's radius inside, w index of refraction
+  float4 sunDisk;     // Ruby scenes: xyz radiance of the sun disk, w cosine of its angular radius
 };
 
 struct RepInfo {
   uint vertexOffset;
   uint indexOffset;
   uint patchOffset;  // Analytic mode: first patch of this rep
-  uint layers;       // Analytic mode: 0 = triangles, 1 = single surface, 2 = thickened (top and bottom)
+  uint layers;       // Analytic mode: 0 = triangles, 1 = single surface, 2 = thickened (top and bottom), 3 = unit sphere
   float4 color;
 };
 
@@ -228,6 +230,24 @@ BoxHit quarticIntersection(float3 o [[origin]], float3 d [[direction]], float tm
                            ray_data PatchPayload& payload [[payload]],
                            device const Patch* patches [[buffer(0)]], device const RepInfo* reps [[buffer(1)]]) {
   RepInfo rep = reps[uid];
+  if (rep.layers == 3) {
+    // The unit sphere: the nearer root of |o + t d|^2 = 1 beyond tmin, in a cancellation free form
+    BoxHit r;
+    r.accept = false;
+    r.distance = tmax;
+    float a = dot(d, d), b = dot(o, d), c = dot(o, o) - 1;
+    float disc = b * b - a * c;
+    if (disc < 0) return r;
+    float q = -(b + copysign(sqrt(disc), b));
+    float t0 = c / q, t1 = q / a;
+    if (t0 > t1) { float s = t0; t0 = t1; t1 = s; }
+    float t = t0 > tmin ? t0 : t1;
+    if (t > tmin && t < tmax) {
+      r.accept = true;
+      r.distance = t;
+    }
+    return r;
+  }
   device const Patch& patch = patches[rep.patchOffset + prim];
   PatchRegs q = loadPatch(patch);
   float3 origin = float3(patch.origin[0], patch.origin[1], patch.origin[2]);
@@ -403,6 +423,7 @@ struct Hit {
   float3 ns;     // Shading normal
   float3 color;
   float eps;     // Ray offset scale near this point
+  float scale;   // Size of what was hit: the radius of an exact sphere, else 1
 };
 
 // NESTED_LEVELS > 2: nested instancing (self-similar instance DAG); the leaf instance's user ID is the rep
@@ -425,6 +446,7 @@ inline Hit traceScene(constant Uniforms& U, instance_acceleration_structure acce
   h.hit = false;
   h.ground = false;
   h.t = INFINITY;
+  h.scale = 1;
   Intersector isect;
   if (!analytic) isect.assume_geometry_type(geometry_type::triangle);
   isect.force_opacity(forced_opacity::opaque);
@@ -435,7 +457,19 @@ inline Hit traceScene(constant Uniforms& U, instance_acceleration_structure acce
 #else
   auto result = analytic ? isect.intersect(r, accel, 0xff, table, payload) : isect.intersect(r, accel, 0xff);
 #endif
-  if (analytic && result.type == intersection_type::bounding_box) {
+  if (analytic && result.type == intersection_type::bounding_box && reps[LEAF_USER_ID(result)].layers == 3) {
+    // Exact sphere: the normal points from its center, and the hit is snapped onto its surface
+    h.hit = true;
+    h.t = result.distance;
+    float4x3 m = result.object_to_world_transform;
+    float radius = length(m[0]);
+    float3 p = o + h.t * d;
+    h.ng = h.ns = normalize(p - m[3]);
+    h.p = m[3] + radius * h.ng;
+    h.scale = radius;
+    h.color = reps[LEAF_USER_ID(result)].color.xyz;
+    h.eps = 2e-5f * radius + 4e-6f * max(max(abs(h.p.x), abs(h.p.y)), abs(h.p.z));
+  } else if (analytic && result.type == intersection_type::bounding_box) {
     h.hit = true;
     h.t = result.distance;
     RepInfo rep = reps[LEAF_USER_ID(result)];
@@ -518,6 +552,29 @@ inline bool occluded(constant Uniforms& U, instance_acceleration_structure accel
   return t > tmin && dot(p, p) < 1e10f;
 }
 
+// Sun visibility through ruby (material 2): the shadow ray passes straight through each ball, losing the
+// Fresnel reflection at both surfaces and the absorption along its chord. Refraction is ignored, so the light a
+// ball focuses (its caustic) is spread over its colored shadow instead; path tracing can't find a delta sun
+// through specular surfaces otherwise. Balls are convex and disjoint, so hits alternate entering and leaving.
+inline float3 rubyTransmittance(constant Uniforms& U, instance_acceleration_structure accel, float3 o, float3 d,
+                                float tmin, device const packed_float3* positions,
+                                device const packed_float3* normals, device const uint* indices,
+                                device const RepInfo* reps, device const Patch* patches, PatchTable table) {
+  float3 Tr = 1;
+  for (int i = 0; i < 64; i++) {
+    Hit h = traceScene(U, accel, o, d, tmin, positions, normals, indices, reps, patches, table);
+    if (!h.hit) return Tr;
+    if (h.ground) return 0;
+    float c = dot(h.ns, -d);
+    Tr *= 1 - fresnelDielectric(abs(c), U.rubySigma.w);
+    if (c < 0) Tr *= exp(-U.rubySigma.xyz * (h.t / h.scale));  // Leaving: absorbed along the chord
+    if (max(Tr.x, max(Tr.y, Tr.z)) < 1e-4f) return 0;
+    o = h.p + h.ng * (dot(h.ng, d) > 0 ? h.eps : -h.eps);
+    tmin = h.eps;
+  }
+  return 0;
+}
+
 // MARK: Integrator
 
 kernel void pathTrace(constant Uniforms& U [[buffer(0)]],
@@ -595,14 +652,47 @@ kernel void pathTrace(constant Uniforms& U [[buffer(0)]],
       gbuffer[2 * pixelIndex + 1] = g1;
     }
 
+    // Ruby scenes: whether every bounce so far was specular, so a miss may see the sun disk. Diffuse bounces
+    // light themselves from the sun by sampling it, so their continuations must not count it again.
+    bool mirror = true;
     for (uint depth = 1;; depth++) {
       Hit h = traceScene(U, accel, o, d, tmin, positions, normals, indices, reps, patches, table);
       if (!h.hit) {
         L += T * envLookup(U, env, d);
+        if (U.material == 2 && mirror && dot(d, U.sunDir.xyz) >= U.sunDisk.w) L += T * U.sunDisk.xyz;
         break;
       }
       if (depth == 1) alpha = 1;
+      bool ruby = !h.ground && U.material == 2;
+      // A ray leaving a ball crossed its inside: absorption along the way, per unit of the ball's own radius, so
+      // that every ball of an exact sphere fractal has the color of the whole
+      if (ruby && dot(d, h.ns) > 0) T *= exp(-U.rubySigma.xyz * (h.t / h.scale));
       if (depth >= U.maxDepth) break;
+
+      if (ruby) {
+        // Smooth dielectric: reflect with the Fresnel probability, else refract. Both keep the throughput.
+        float3 n = h.ns;
+        float c = dot(n, -d);  // Positive from outside
+        float eta = U.rubySigma.w;
+        float3 wo;
+        if (sampler.get1D(bounceSlot(depth, slotLobe)) < fresnelDielectric(c, eta)) {
+          wo = d + 2 * c * n;
+        } else {
+          float e = c > 0 ? 1 / eta : eta;
+          float3 nn = c > 0 ? n : -n;
+          float ca = abs(c);
+          wo = normalize(e * d + (e * ca - sqrt(max(0.0f, 1 - e * e * (1 - ca * ca)))) * nn);
+        }
+        if (depth >= 5) {
+          float q = min(max(T.x, max(T.y, T.z)), 0.95f);
+          if (sampler.get1D(bounceSlot(depth, slotRoulette)) >= q) break;
+          T /= q;
+        }
+        o = h.p + h.ng * (dot(h.ng, wo) > 0 ? h.eps : -h.eps);
+        d = wo;
+        tmin = h.eps;
+        continue;
+      }
 
       float3 wi = -d;
       float3 ns = h.ns;
@@ -627,10 +717,13 @@ kernel void pathTrace(constant Uniforms& U [[buffer(0)]],
         float cosO = dot(ns, wo);
         if (cosO > 0) {
           float3 off = h.ng * (dot(h.ng, wo) > 0 ? sideEps : -sideEps);
-          if (!occluded(U, accel, h.p + off, wo, sideEps, table)) {
+          float3 vis = U.material == 2
+            ? rubyTransmittance(U, accel, h.p + off, wo, sideEps, positions, normals, indices, reps, patches, table)
+            : float3(occluded(U, accel, h.p + off, wo, sideEps, table) ? 0 : 1);
+          if (any(vis > 0)) {
             float3 f = diffuse * (cosO / M_PI_F);
             if (h.ground) f *= (1 - Fi) * (1 - fresnelDielectric(cosO, U.plasticEta)) / (U.plasticEta * U.plasticEta);
-            L += T * f * U.sunIrradiance.xyz;
+            L += T * f * vis * U.sunIrradiance.xyz;
           }
         }
       }
@@ -651,6 +744,7 @@ kernel void pathTrace(constant Uniforms& U [[buffer(0)]],
         if (cosO <= 0) break;
         T *= diffuse;
         if (h.ground) T *= (1 - Fi) * (1 - fresnelDielectric(cosO, U.plasticEta)) / (U.plasticEta * U.plasticEta) / (1 - probSpecular);
+        mirror = false;
       }
 
       // Russian roulette, as Mitsuba (rrDepth 5)

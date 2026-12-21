@@ -6,6 +6,7 @@ import simd
 public enum Material: String, Sendable {
   case colors  // Diffuse, one random wheel color per representative
   case gold  // Smooth gold conductor
+  case ruby  // Smooth dielectric with red absorption inside
 }
 
 public struct Camera: Sendable {

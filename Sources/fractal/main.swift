@@ -356,6 +356,31 @@ do {
     try image.tonemapped(key: Float(opts.double("key") ?? 0.3)).writePNG(URL(fileURLWithPath: opts.flags["png"] ?? out.replacingOccurrences(of: ".exr", with: ".png")))
     print("wrote \(out)")
 
+  case "sphereflake":
+    // Sphere flake in translucent ruby: fractal sphereflake [--levels 6] [--width 2000] [--height 1500] [--spp 256]
+    let levels = opts.int("levels") ?? 6
+    let w = opts.int("width") ?? 2000, h = opts.int("height") ?? 1500
+    let start = Date()
+    let surf = sphereFlakeSurface(levels: levels, radius: 1, analytic: opts.flags["tessellated"] == nil)
+    log(String(format: "sphere flake: %d balls, %.2f s", surf.patchCount, Date().timeIntervalSince(start)))
+    var camera = Camera(origin: SIMD3(opts.double("cx") ?? 5.2, opts.double("cy") ?? -4.0, opts.double("cz") ?? 2.6),
+                        target: SIMD3(0, 0, opts.double("tz") ?? 1.0))
+    camera.fov = opts.double("fov") ?? 40
+    var settings = RenderSettings(camera: camera, sunDirection: SIMD3(opts.double("sx") ?? -0.5, opts.double("sy") ?? -0.25, opts.double("sz") ?? 1),
+                                  material: .ruby, maxDepth: opts.int("max-depth") ?? 48)
+    settings.groundDiffuse = opts.double("ground") ?? 0.5
+    let renderer = try Renderer(surface: surf, settings: settings)
+    renderer.seed = UInt32(opts.int("seed") ?? 0)
+    let t0 = Date()
+    let acc = renderer.render(camera: camera, fullWidth: w, fullHeight: h, width: w, height: h,
+                              samples: opts.int("spp") ?? 256)
+    let image = FloatImage(width: w, height: h, pixels: acc.pixels())
+    log(String(format: "rendered %dx%d in %.2f s", w, h, Date().timeIntervalSince(t0)))
+    let out = opts.flags["o"] ?? "sphereflake.exr"
+    try image.writeEXRFile(URL(fileURLWithPath: out))
+    try image.tonemapped(key: Float(opts.double("key") ?? 0.3)).writePNG(URL(fileURLWithPath: out.replacingOccurrences(of: ".exr", with: ".png")))
+    print("wrote \(out)")
+
   case "compare":
     let s = scene(opts.positional.first)
     let ref = try reference(s)

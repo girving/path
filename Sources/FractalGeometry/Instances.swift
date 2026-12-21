@@ -28,6 +28,8 @@ public struct RepGeometry: Sendable {
   public var patches: [QuarticPatch]? = nil
   /// Whether patches are thickened into two layers
   public var thick = false
+  /// The unit sphere, intersected exactly (positions, normals and tris then only describe it for previews)
+  public var sphere = false
 }
 
 /// Add the neighbors of a vertex not yet seen, starting from the earliest seen neighbor
