@@ -46,3 +46,5 @@ github.com/girving/poster nearly pixel for pixel. See README.md for usage.
   `mkdir /tmp/gpu-bench.lock` (remove it after) around timed runs, keep each run under about 2 minutes, and
   repeat suspicious numbers.
 - Don't commit build outputs (`.build`, `iOS/build`, the generated Xcode project).
+- Push to GitHub only occasionally, batching several commits, to keep CI load low. Run `swift test -c release`
+  locally before each commit instead.
