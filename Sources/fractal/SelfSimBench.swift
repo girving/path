@@ -131,7 +131,9 @@ func selfSimBench(_ opts: Options) throws {
       default:
         fatalError("unknown config \(config)")
       }
-      let tracer = try SelfSimilarTracer(system: system!, settings: RenderSettings(scene: sc), structure: structure,
+      var settings = RenderSettings(scene: sc)
+      if let m = opts.int("max-depth") { settings.maxDepth = m }
+      let tracer = try SelfSimilarTracer(system: system!, settings: settings, structure: structure,
                                          camera: sc.camera, width: w)
       tracer.primaryOnly = primary
       tracer.seed = UInt32(opts.int("seed") ?? 0)

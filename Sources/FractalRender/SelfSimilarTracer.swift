@@ -156,7 +156,7 @@ public final class SelfSimilarTracer: @unchecked Sendable {
   var stateAS: [MTLAccelerationStructure] = []
   var leafMesh: [MTLAccelerationStructure] = []
   var instanceAS: MTLAccelerationStructure!
-  var env, envMarginal, envConditional, envPdf, filterTable: MTLBuffer!
+  var env, filterTable: MTLBuffer!
   var uniformsBase = SSUniforms()
 
   // Statistics
@@ -768,36 +768,12 @@ public final class SelfSimilarTracer: @unchecked Sendable {
   func updateLighting() {
     let s = settings.sunSky
     let (w, h, texels) = s.environmentMap()
-    var data = [SIMD4<Float>](), weights = [Double]()
-    for y in 0..<h {
-      let sinTheta = sin((Double(y) + 0.5) * .pi / Double(h))
-      for x in 0..<w {
-        let t = texels[y * w + x] * settings.skyTint
-        data.append(SIMD4(Float(t.x), Float(t.y), Float(t.z), 0))
-        let c = texels[y * w + x]
-        weights.append(max(0, 0.212671 * c.x + 0.715160 * c.y + 0.072169 * c.z) * sinTheta)
-      }
-    }
-    let total = weights.reduce(0, +)
-    var marginal: [Float] = [0], conditional: [Float] = [], pdf: [Float] = []
-    var acc = 0.0
-    for y in 0..<h {
-      let row = weights[(y * w)..<((y + 1) * w)]
-      let rowSum = row.reduce(0, +)
-      acc += rowSum
-      marginal.append(Float(acc / total))
-      var c = 0.0
-      conditional.append(0)
-      for v in row {
-        c += v
-        conditional.append(Float(rowSum > 0 ? c / rowSum : 0))
-      }
-      for v in row { pdf.append(Float(v / total * Double(w * h) / (2 * .pi * .pi))) }
+    var data = [SIMD4<Float>]()
+    for t in texels {
+      let c = t * settings.skyTint
+      data.append(SIMD4(Float(c.x), Float(c.y), Float(c.z), 0))
     }
     env = device.makeBuffer(bytes: data, length: data.count * 16, options: .storageModeShared)!
-    envMarginal = device.makeBuffer(bytes: marginal, length: marginal.count * 4, options: .storageModeShared)!
-    envConditional = device.makeBuffer(bytes: conditional, length: conditional.count * 4, options: .storageModeShared)!
-    envPdf = device.makeBuffer(bytes: pdf, length: pdf.count * 4, options: .storageModeShared)!
     let sun = s.sunLightDirection, irr = s.sunIrradiance * settings.sunTint
     uniformsBase.sunDir = SIMD4(Float(sun.x), Float(sun.y), Float(sun.z), 0)
     uniformsBase.sunIrradiance = SIMD4(Float(irr.x), Float(irr.y), Float(irr.z), 0)
@@ -860,9 +836,6 @@ public final class SelfSimilarTracer: @unchecked Sendable {
       enc.setBuffer(indices, offset: 0, index: 4)
       enc.setBuffer(geom, offset: 0, index: 5)
       enc.setBuffer(env, offset: 0, index: 6)
-      enc.setBuffer(envMarginal, offset: 0, index: 7)
-      enc.setBuffer(envConditional, offset: 0, index: 8)
-      enc.setBuffer(envPdf, offset: 0, index: 9)
       enc.setBuffer(filterTable, offset: 0, index: 10)
       enc.setBuffer(accum, offset: 0, index: 11)
       enc.setBuffer(triRep, offset: 0, index: 12)

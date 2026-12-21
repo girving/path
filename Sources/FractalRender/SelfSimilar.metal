@@ -76,15 +76,51 @@ inline uint hash(uint x) {
   return x;
 }
 
-struct Rng {
-  uint state;
-  float next() {
-    state = state * 747796405u + 2891336453u;
-    uint w = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
-    w = (w >> 22u) ^ w;
-    return float(w >> 8) * (1.0f / 16777216.0f);
+// Quasi-Monte Carlo sampling, as Shaders.metal: per-pixel Owen-scrambled padded Sobol, fixed slots per decision
+inline uint owenScramble(uint x, uint seed) {
+  x = reverse_bits(x);
+  x ^= x * 0x3d20adeau;
+  x += seed;
+  x *= (seed >> 16) | 1u;
+  x ^= x * 0x05526c56u;
+  x ^= x * 0x53a22864u;
+  return reverse_bits(x);
+}
+
+inline uint sobol1(uint i) {
+  uint x = 0;
+  for (uint v = 1u << 31; i; i >>= 1, v ^= v >> 1) {
+    if (i & 1) x ^= v;
+  }
+  return x;
+}
+
+inline float unitFloat(uint x) { return float(x >> 8) * (1.0f / 16777216.0f); }
+
+struct Sampler {
+  uint index;  // Sample index within the pixel
+  uint seed;   // Pixel randomization
+
+  float2 get2D(uint slot) {
+    uint s = hash(seed ^ hash(slot + 0x2545f491u));
+    uint i = owenScramble(index, s);
+    return float2(unitFloat(owenScramble(reverse_bits(i), hash(s ^ 0x68e31da4u))),
+                  unitFloat(owenScramble(sobol1(i), hash(s ^ 0xb5297a4du))));
+  }
+
+  float get1D(uint slot) {
+    uint s = hash(seed ^ hash(slot + 0x2545f491u));
+    return unitFloat(owenScramble(reverse_bits(owenScramble(index, s)), hash(s ^ 0x68e31da4u)));
   }
 };
+
+enum BounceSlot : uint {
+  slotBsdf,      // BSDF direction (2D)
+  slotLobe,      // Ground: specular or diffuse (1D)
+  slotRoulette,  // Russian roulette (1D)
+  slotsPerBounce
+};
+inline uint bounceSlot(uint depth, BounceSlot slot) { return 1 + (depth - 1) * slotsPerBounce + slot; }
 
 // MARK: Sampling helpers
 
@@ -102,10 +138,6 @@ inline float3 cosineHemisphere(float2 u) {
   return float3(r * cos(phi), r * sin(phi), sqrt(max(0.0f, 1 - u.x)));
 }
 
-inline float powerHeuristic(float a, float b) {
-  a *= a; b *= b;
-  return a / (a + b);
-}
 
 // Mitsuba's fresnelDielectricExt
 inline float fresnelDielectric(float cosThetaI, float eta) {
@@ -154,37 +186,6 @@ inline float3 envLookup(constant Uniforms& U, device const float4* env, float3 d
   return mix(a, b, ty);
 }
 
-// Pdf (solid angle) of sampling direction d from the piecewise constant texel distribution
-inline float envPdf(constant Uniforms& U, device const float* pdfTable, float3 d) {
-  float2 uv = envUV(d);
-  int x = min(int(uv.x * U.envWidth), int(U.envWidth) - 1);
-  int y = min(int(uv.y * U.envHeight), int(U.envHeight) - 1);
-  float sinTheta = sqrt(max(1e-12f, 1 - d.z * d.z));
-  return pdfTable[y * U.envWidth + x] / sinTheta;
-}
-
-inline uint upperBound(device const float* cdf, uint n, float u) {
-  // First index i in [0,n) with cdf[i+1] > u, for cdf of length n+1
-  uint lo = 0, hi = n;
-  while (lo < hi) {
-    uint mid = (lo + hi) / 2;
-    if (cdf[mid + 1] <= u) lo = mid + 1; else hi = mid;
-  }
-  return min(lo, n - 1);
-}
-
-inline float3 envSample(constant Uniforms& U, device const float* marginal, device const float* conditional,
-                        float2 u, thread float2& texel) {
-  uint w = U.envWidth, h = U.envHeight;
-  uint y = upperBound(marginal, h, u.x);
-  float dy = (u.x - marginal[y]) / max(1e-12f, marginal[y + 1] - marginal[y]);
-  device const float* row = conditional + y * (w + 1);
-  uint x = upperBound(row, w, u.y);
-  float dx = (u.y - row[x]) / max(1e-12f, row[x + 1] - row[x]);
-  texel = float2(x, y);
-  float phi = (x + dx) / w * 2 * M_PI_F, theta = (y + dy) / h * M_PI_F;
-  return float3(sin(phi) * sin(theta), cos(phi) * sin(theta), cos(theta));
-}
 
 // MARK: Scene intersection
 
@@ -244,6 +245,15 @@ inline void traceInstances(thread Hit& h, instance_acceleration_structure accel,
     float s = length(m[0]);
     h.eps = 1e-4f * s + 4e-6f * max(max(abs(h.p.x), abs(h.p.y)), abs(h.p.z));
   }
+}
+
+// Whether a shadow ray hits the ground disk, exactly as camera and path rays see it: nearly horizontal rays pass
+// beyond its 1e5 radius edge to the sky below the horizon, so shadow rays must not treat it as infinite
+inline bool groundDiskBlocks(constant Uniforms& U, float3 o, float3 d, float tmin) {
+  if (!(U.flags & 1) || d.z >= 0 || o.z <= 0) return false;
+  float t = -o.z / d.z;
+  float2 p = o.xy + t * d.xy;
+  return t > tmin && dot(p, p) < 1e10f;
 }
 
 inline bool occludedInstances(instance_acceleration_structure accel, float3 o, float3 d, float tmin) {
@@ -480,6 +490,12 @@ inline void travBegin(constant Uniforms& U, Graph G, thread SSTrav& T, float3 o,
 }
 
 // The parked hardware query of the current node's own mesh
+#ifdef SS_NO_LEAF2
+#define SS_LEAF_OK (T.tmin >= 0.05f)  // Ablation: secondary rays (tmin is a small epsilon) skip leaf queries
+#else
+#define SS_LEAF_OK true
+#endif
+
 inline void travLeaf(constant Uniforms& U, Graph G, thread SSTrav& T, thread intersector<triangle_data>& isect) {
   uint mesh = T.pend;
   T.pend = ~0u;
@@ -511,7 +527,7 @@ inline void travStep(constant Uniforms& U, Graph G, thread SSTrav& T, thread SSC
     if (T.fresh) {
       T.fresh = false;
       COUNT(nodes);
-      if (own && T.cur.ownMesh != ~0u && slabInv(T.o, inv, T.cur.ownLo, T.cur.ownHi, T.tmin, T.best.t, te)) {
+      if (own && T.cur.ownMesh != ~0u && SS_LEAF_OK && slabInv(T.o, inv, T.cur.ownLo, T.cur.ownHi, T.tmin, T.best.t, te)) {
         COUNT(leaf);
 #ifdef SS_LEAFBATCH
         T.pend = T.cur.ownMesh;
@@ -1164,7 +1180,7 @@ inline Hit traceScene(constant Uniforms& U, SCENE_PARAMS, float3 o, float3 d, fl
 }
 
 inline bool occluded(constant Uniforms& U, SCENE_PARAMS, float3 o, float3 d, float tmin, float2 fp) {
-  if ((U.flags & 1) && d.z < 0 && o.z > 0) return true;
+  if (groundDiskBlocks(U, o, d, tmin)) return true;
 #ifdef SS_PORTAL
   PResult pr;
   return tracePortals(U, G, o, d, tmin, INFINITY, true, fp, pr);
@@ -1186,9 +1202,6 @@ kernel void pathTrace(constant Uniforms& U [[buffer(0)]],
                       device const uint* indices [[buffer(4)]],
                       device const GeomInfo* geom [[buffer(5)]],
                       device const float4* env [[buffer(6)]],
-                      device const float* envMarginal [[buffer(7)]],
-                      device const float* envConditional [[buffer(8)]],
-                      device const float* envPdfTable [[buffer(9)]],
                       device const float* filterTable [[buffer(10)]],
                       device float4* accum [[buffer(11)]],
                       device const ushort* triRep [[buffer(12)]],
@@ -1233,12 +1246,12 @@ kernel void pathTrace(constant Uniforms& U [[buffer(0)]],
 
   for (uint s = 0; s < U.samples; s++) {
     uint sampleIndex = U.sampleStart + s;
-    Rng rng;
-    rng.state = hash(hash(pixel.x + hash(pixel.y + hash(U.seed))) ^ hash(sampleIndex * 0x9e3779b9u + 0x632be5abu));
+    Sampler sampler = {sampleIndex, hash(pixel.x + hash(pixel.y + hash(U.seed)))};
 
     // Gaussian filter: importance sample the pixel offset from the tabulated inverse CDF
-    float fx = filterTable[min(uint(rng.next() * 1024), 1023u)];
-    float fy = filterTable[min(uint(rng.next() * 1024), 1023u)];
+    float2 uf = sampler.get2D(0);
+    float fx = filterTable[min(uint(uf.x * 1024), 1023u)];
+    float fy = filterTable[min(uint(uf.y * 1024), 1023u)];
     // Temporal antialiasing jitters the whole camera per frame instead (flag 4), keeping the first sample
     // and the G-buffer on one ray
     bool shared = (U.flags & 4) && s == 0;
@@ -1253,16 +1266,12 @@ kernel void pathTrace(constant Uniforms& U [[buffer(0)]],
 
     float3 L = 0, T = 1;
     float alpha = 0;
-    bool specular = true;  // Previous bounce was a delta (or camera)
-    float bsdfPdf = 0;
     float tmin = 0.1f;  // Mitsuba nearClip
     float2 fp = float2(0, U.pixelSpread);  // Ray footprint: width at the origin, growth per unit distance
     for (uint depth = 1;; depth++) {
       Hit h = traceScene(U, SCENE_ARGS, o, d, tmin, fp);
       if (!h.hit) {
-        float3 Le = envLookup(U, env, d);
-        if (specular) L += T * Le;
-        else L += T * Le * powerHeuristic(bsdfPdf, envPdf(U, envPdfTable, d));
+        L += T * envLookup(U, env, d);
         break;
       }
       if (depth == 1) alpha = 1;
@@ -1294,9 +1303,9 @@ kernel void pathTrace(constant Uniforms& U [[buffer(0)]],
       }
 
       float sideEps = h.eps;
-      // Emitter sampling (diffuse components only)
+      // Sun sampling (diffuse components only): a directional light, delta in direction. The sky has no light
+      // sampling: BSDF rays find it (see Shaders.metal)
       if (!gold) {
-        // Sun: directional light, delta in direction so no MIS
         float3 wo = U.sunDir.xyz;
         float cosO = dot(ns, wo);
         if (cosO > 0) {
@@ -1307,23 +1316,6 @@ kernel void pathTrace(constant Uniforms& U [[buffer(0)]],
             L += T * f * U.sunIrradiance.xyz;
           }
         }
-        // Sky
-        float2 texel;
-        float3 we = envSample(U, envMarginal, envConditional, float2(rng.next(), rng.next()), texel);
-        float cosE = dot(ns, we);
-        if (cosE > 0) {
-          float lightPdf = envPdf(U, envPdfTable, we);
-          float3 off = h.ng * (dot(h.ng, we) > 0 ? sideEps : -sideEps);
-          if (lightPdf > 0 && !occluded(U, SCENE_ARGS, h.p + off, we, sideEps, fp)) {
-            float3 f = diffuse * (cosE / M_PI_F);
-            float pdfB = cosE / M_PI_F;
-            if (h.ground) {
-              f *= (1 - Fi) * (1 - fresnelDielectric(cosE, U.plasticEta)) / (U.plasticEta * U.plasticEta);
-              pdfB *= 1 - probSpecular;
-            }
-            L += T * f * envLookup(U, env, we) / lightPdf * powerHeuristic(lightPdf, pdfB);
-          }
-        }
       }
 
       // BSDF sampling
@@ -1331,32 +1323,24 @@ kernel void pathTrace(constant Uniforms& U [[buffer(0)]],
       if (gold) {
         wo = 2 * cosI * ns - wi;
         T *= fresnelConductor(cosI, U.goldEta.xyz, U.goldK.xyz);
-        specular = true;
-      } else if (h.ground && rng.next() < probSpecular) {
+      } else if (h.ground && sampler.get1D(bounceSlot(depth, slotLobe)) < probSpecular) {
         wo = float3(-wi.x, -wi.y, wi.z);
         // Fi / probSpecular, with specular reflectance 1
         T *= Fi / probSpecular;
-        specular = true;
       } else {
-        float3 local = cosineHemisphere(float2(rng.next(), rng.next()));
+        float3 local = cosineHemisphere(sampler.get2D(bounceSlot(depth, slotBsdf)));
         wo = F * local;
         float cosO = local.z;
         if (cosO <= 0) break;
-        if (h.ground) {
-          T *= diffuse * ((1 - Fi) * (1 - fresnelDielectric(cosO, U.plasticEta)) / (U.plasticEta * U.plasticEta) / (1 - probSpecular));
-          bsdfPdf = (1 - probSpecular) * cosO / M_PI_F;
-        } else {
-          T *= diffuse;
-          bsdfPdf = cosO / M_PI_F;
-        }
-        specular = false;
+        T *= diffuse;
+        if (h.ground) T *= (1 - Fi) * (1 - fresnelDielectric(cosO, U.plasticEta)) / (U.plasticEta * U.plasticEta) / (1 - probSpecular);
         fp.y = max(fp.y, U.diffuseSpread);
       }
 
       // Russian roulette, as Mitsuba (rrDepth 5)
       if (depth >= 5) {
         float q = min(max(T.x, max(T.y, T.z)), 0.95f);
-        if (rng.next() >= q) break;
+        if (sampler.get1D(bounceSlot(depth, slotRoulette)) >= q) break;
         T /= q;
       }
 
@@ -1379,11 +1363,11 @@ kernel void pathTrace(constant Uniforms& U [[buffer(0)]],
 // MARK: Persistent path tracing
 //
 // Shader traversal diverges: a group of 32 lanes runs as long as its busiest lane, lanes whose path ended sit
-// idle until the group's longest path finishes, and the three places a bounce traces (path ray, sun shadow, sky
-// shadow) each run with only the lanes that took that branch. Here a fixed pool of threads loops: every
-// iteration each lane issues exactly one ray through a single trace site, then advances its own path, and a lane
-// whose path ends takes the next (pixel, sample) from a global counter. Random numbers are drawn in the same order
-// as pathTrace, so images match it sample for sample.
+// idle until the group's longest path finishes, and the two places a bounce traces (path ray, sun shadow) each
+// run with only the lanes that took that branch. Here a fixed pool of threads loops: every iteration each lane
+// issues exactly one ray through a single trace site, then advances its own path, and a lane whose path ends takes
+// the next (pixel, sample) from a global counter. Samples come from the same slots as pathTrace, so images match
+// it sample for sample.
 
 // One ray for a lane: a path ray (closest hit, shaded) or a shadow ray (any hit)
 inline Hit traceQuery(constant Uniforms& U, SCENE_PARAMS, float3 o, float3 d, float tmin, bool shadow) {
@@ -1391,7 +1375,7 @@ inline Hit traceQuery(constant Uniforms& U, SCENE_PARAMS, float3 o, float3 d, fl
   h.hit = false;
   h.ground = false;
   h.t = INFINITY;
-  bool groundBlocks = shadow && (U.flags & 1) && d.z < 0 && o.z > 0;
+  bool groundBlocks = shadow && groundDiskBlocks(U, o, d, tmin);
   SSResult r;
   bool found = !groundBlocks && traceGraph(U, G, o, d, tmin, INFINITY, shadow, r);
   if (shadow) {
@@ -1433,9 +1417,6 @@ kernel void pathTracePersistent(constant Uniforms& U [[buffer(0)]],
                                 device const uint* indices [[buffer(4)]],
                                 device const GeomInfo* geom [[buffer(5)]],
                                 device const float4* env [[buffer(6)]],
-                                device const float* envMarginal [[buffer(7)]],
-                                device const float* envConditional [[buffer(8)]],
-                                device const float* envPdfTable [[buffer(9)]],
                                 device const float* filterTable [[buffer(10)]],
                                 device atomic_float* accum [[buffer(11)]],
                                 device const ushort* triRep [[buffer(12)]],
@@ -1476,17 +1457,16 @@ kernel void pathTracePersistent(constant Uniforms& U [[buffer(0)]],
   // Path state
   bool active = false;
   uint pixelIndex = 0;
-  Rng rng;
+  Sampler sampler = {0, 0};
   float3 o = 0, d = 0, L = 0, T = 1;
-  float alpha = 0, bsdfPdf = 0, tmin = 0;
-  bool specular = true;
+  float alpha = 0, tmin = 0;
   float2 fp = 0;
   uint depth = 1;
-  // Pending rays: 0 = path ray, 1 = sun shadow, 2 = sky shadow; shadow rays add their contribution if unblocked
+  // Pending rays: 0 = path ray, 1 = sun shadow; the shadow ray adds its contribution if unblocked
   uint step = 0;
-  bool sunPending = false, skyPending = false, cont = false;
-  float3 sunO = 0, skyO = 0, skyD = 0, sunC = 0, skyC = 0;
-  float sunEps = 0, skyEps = 0;
+  bool sunPending = false, cont = false;
+  float3 sunO = 0, sunC = 0;
+  float sunEps = 0;
 
   // Traversal state of this lane's current ray
   SSTrav Q;
@@ -1574,17 +1554,14 @@ kernel void pathTracePersistent(constant Uniforms& U [[buffer(0)]],
       }
       bool finished = false;
       if (shadow) {
-        if (!h.hit) L += step == 1 ? sunC : skyC;
-        if (step == 1 && skyPending) step = 2;
-        else if (cont) step = 0;
+        if (!h.hit) L += sunC;
+        if (cont) step = 0;
         else finished = true;
       } else {
         // Path ray: the body of pathTrace's bounce loop, with shadow rays queued instead of traced
-        sunPending = skyPending = cont = false;
+        sunPending = cont = false;
         if (!h.hit) {
-          float3 Le = envLookup(U, env, d);
-          if (specular) L += T * Le;
-          else L += T * Le * powerHeuristic(bsdfPdf, envPdf(U, envPdfTable, d));
+          L += T * envLookup(U, env, d);
           finished = true;
         } else {
           if (depth == 1) alpha = 1;
@@ -1622,25 +1599,6 @@ kernel void pathTracePersistent(constant Uniforms& U [[buffer(0)]],
                   sunEps = sideEps;
                   sunC = T * f * U.sunIrradiance.xyz;
                 }
-                float2 texel;
-                float3 we = envSample(U, envMarginal, envConditional, float2(rng.next(), rng.next()), texel);
-                float cosE = dot(ns, we);
-                if (cosE > 0) {
-                  float lightPdf = envPdf(U, envPdfTable, we);
-                  if (lightPdf > 0) {
-                    float3 f = diffuse * (cosE / M_PI_F);
-                    float pdfB = cosE / M_PI_F;
-                    if (h.ground) {
-                      f *= (1 - Fi) * (1 - fresnelDielectric(cosE, U.plasticEta)) / (U.plasticEta * U.plasticEta);
-                      pdfB *= 1 - probSpecular;
-                    }
-                    skyPending = true;
-                    skyO = h.p + h.ng * (dot(h.ng, we) > 0 ? sideEps : -sideEps);
-                    skyD = we;
-                    skyEps = sideEps;
-                    skyC = T * f * envLookup(U, env, we) / lightPdf * powerHeuristic(lightPdf, pdfB);
-                  }
-                }
               }
               // BSDF sampling
               float3 wo;
@@ -1648,32 +1606,24 @@ kernel void pathTracePersistent(constant Uniforms& U [[buffer(0)]],
               if (gold) {
                 wo = 2 * cosI * ns - wi;
                 T *= fresnelConductor(cosI, U.goldEta.xyz, U.goldK.xyz);
-                specular = true;
-              } else if (h.ground && rng.next() < probSpecular) {
+              } else if (h.ground && sampler.get1D(bounceSlot(depth, slotLobe)) < probSpecular) {
                 wo = float3(-wi.x, -wi.y, wi.z);
                 T *= Fi / probSpecular;
-                specular = true;
               } else {
-                float3 local = cosineHemisphere(float2(rng.next(), rng.next()));
+                float3 local = cosineHemisphere(sampler.get2D(bounceSlot(depth, slotBsdf)));
                 wo = F * local;
                 float cosO = local.z;
                 if (cosO <= 0) {
                   alive = false;
                 } else {
-                  if (h.ground) {
-                    T *= diffuse * ((1 - Fi) * (1 - fresnelDielectric(cosO, U.plasticEta)) / (U.plasticEta * U.plasticEta) / (1 - probSpecular));
-                    bsdfPdf = (1 - probSpecular) * cosO / M_PI_F;
-                  } else {
-                    T *= diffuse;
-                    bsdfPdf = cosO / M_PI_F;
-                  }
-                  specular = false;
+                  T *= diffuse;
+                  if (h.ground) T *= (1 - Fi) * (1 - fresnelDielectric(cosO, U.plasticEta)) / (U.plasticEta * U.plasticEta) / (1 - probSpecular);
                   fp.y = max(fp.y, U.diffuseSpread);
                 }
               }
               if (alive && depth >= 5) {
                 float q = min(max(T.x, max(T.y, T.z)), 0.95f);
-                if (rng.next() >= q) alive = false;
+                if (sampler.get1D(bounceSlot(depth, slotRoulette)) >= q) alive = false;
                 else T /= q;
               }
               if (alive) {
@@ -1684,7 +1634,6 @@ kernel void pathTracePersistent(constant Uniforms& U [[buffer(0)]],
                 depth++;
               }
               if (sunPending) step = 1;
-              else if (skyPending) step = 2;
               else if (cont) step = 0;
               else finished = true;
             }
@@ -1721,9 +1670,10 @@ kernel void pathTracePersistent(constant Uniforms& U [[buffer(0)]],
 #endif
           uint2 pixel = uint2(pixelIndex % U.size.x, pixelIndex / U.size.x) + U.offset;
           uint sampleIndex = U.sampleStart + s;
-          rng.state = hash(hash(pixel.x + hash(pixel.y + hash(U.seed))) ^ hash(sampleIndex * 0x9e3779b9u + 0x632be5abu));
-          float fx = filterTable[min(uint(rng.next() * 1024), 1023u)];
-          float fy = filterTable[min(uint(rng.next() * 1024), 1023u)];
+          sampler = {sampleIndex, hash(pixel.x + hash(pixel.y + hash(U.seed)))};
+          float2 uf = sampler.get2D(0);
+          float fx = filterTable[min(uint(uf.x * 1024), 1023u)];
+          float fy = filterTable[min(uint(uf.y * 1024), 1023u)];
           float px = pixel.x + 0.5f + fx, py = pixel.y + 0.5f + fy;
           float sx = 2 * px / U.fullSize.x - 1, sy = 1 - 2 * py / U.fullSize.y;
           d = normalize(U.camForward.xyz + sx * U.camRight.xyz + sy * U.camUp.xyz);
@@ -1731,8 +1681,6 @@ kernel void pathTracePersistent(constant Uniforms& U [[buffer(0)]],
           L = 0;
           T = 1;
           alpha = 0;
-          specular = true;
-          bsdfPdf = 0;
           tmin = 0.1f;
           fp = float2(0, U.pixelSpread);
           depth = 1;
@@ -1747,10 +1695,10 @@ kernel void pathTracePersistent(constant Uniforms& U [[buffer(0)]],
     if (active && !issued) {
       issued = true;
       shadow = step != 0;
-      qo = step == 0 ? o : step == 1 ? sunO : skyO;
-      qd = step == 0 ? d : step == 1 ? U.sunDir.xyz : skyD;
-      float qt = step == 0 ? tmin : step == 1 ? sunEps : skyEps;
-      groundBlocks = shadow && (U.flags & 1) && qd.z < 0 && qo.z > 0;
+      qo = shadow ? sunO : o;
+      qd = shadow ? U.sunDir.xyz : d;
+      float qt = shadow ? sunEps : tmin;
+      groundBlocks = shadow && groundDiskBlocks(U, qo, qd, qt);
       travBegin(U, G, Q, qo, qd, qt, INFINITY, shadow);
       if (groundBlocks) Q.sp = 0;
     }
