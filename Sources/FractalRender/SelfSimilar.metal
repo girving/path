@@ -9,6 +9,11 @@
 //     per-state primitive acceleration structures, with the ray in the local frame. Optionally the top levels
 //     sit in a hardware instance structure, and descent stops at a level of detail block once a subtree's
 //     projected size is a few pixels (footprint termination, for unbounded depth).
+//
+// Diagnostic macros (set with SS_MACROS="A,B"; they change images, so never in production): SS_LEAN (no shading),
+// SS_SCRAMBLE (scatter pixels across threads), SS_NO_LEAF2 (secondary rays skip leaf queries), SS_NO_SUN and
+// SS_NO_BOUNCE (persistent kernel: drop sun shadow rays or bounce rays), SS_SHADOW_CLOSEST (shadow rays find the
+// closest hit), SS_COUNT_UPS (with stats: the leaf counter counts stackless up moves instead).
 
 #include <metal_stdlib>
 #include <metal_raytracing>
@@ -318,9 +323,6 @@ struct Graph {
 #if defined(SS_PORTAL) || defined(SS_STATS)
   device atomic_uint* stats;
 #endif
-#ifdef SS_TGBOX
-  threadgroup const float4* box;  // Experiment: child boxes (lo, hi) in threadgroup memory
-#endif
 };
 
 #ifndef SS_STACK
@@ -422,7 +424,6 @@ struct SSTrav {
   int level;
   int sp;     // 1 while traversing
   bool fresh; // the current node was just entered: test its own mesh
-  uint pend;  // Own mesh whose hardware query is parked (~0 if none), so a SIMD group can run them together
   float tmin;
   bool any, found;
   SSResult best;
@@ -485,35 +486,14 @@ inline void travBegin(constant Uniforms& U, Graph G, thread SSTrav& T, float3 o,
   T.best.t = tmax;
   T.o0 = o;
   T.d0 = d;
-  T.pend = ~0u;
   travRoot(U, G, T, 0);
 }
 
-// The parked hardware query of the current node's own mesh
 #ifdef SS_NO_LEAF2
 #define SS_LEAF_OK (T.tmin >= 0.05f)  // Ablation: secondary rays (tmin is a small epsilon) skip leaf queries
 #else
 #define SS_LEAF_OK true
 #endif
-
-inline void travLeaf(constant Uniforms& U, Graph G, thread SSTrav& T, thread intersector<triangle_data>& isect) {
-  uint mesh = T.pend;
-  T.pend = ~0u;
-  isect.accept_any_intersection(T.any);
-  auto r = isect.intersect(ray(T.o, T.d, T.tmin, T.best.t), G.leafMesh[mesh].as);
-  if (r.type == intersection_type::triangle) {
-    T.found = true;
-    T.best.t = r.distance;
-    T.best.leafMesh = mesh;
-    T.best.prim = r.primitive_id;
-    T.best.bary = r.triangle_barycentric_coord;
-    T.best.scale = 1 / length(T.d);
-    float4 q = float4(0, 0, 0, 1);
-    for (int k = 0; k <= T.level; k++) q = qmul(q, travRecord(G, T, k).q);
-    T.best.q = q;
-    if (T.any) T.sp = 0;
-  }
-}
 
 inline void travStep(constant Uniforms& U, Graph G, thread SSTrav& T, thread SSCount& cnt,
                      thread intersector<triangle_data>& isect) {
@@ -528,10 +508,8 @@ inline void travStep(constant Uniforms& U, Graph G, thread SSTrav& T, thread SSC
       T.fresh = false;
       COUNT(nodes);
       if (own && T.cur.ownMesh != ~0u && SS_LEAF_OK && slabInv(T.o, inv, T.cur.ownLo, T.cur.ownHi, T.tmin, T.best.t, te)) {
+#ifndef SS_COUNT_UPS
         COUNT(leaf);
-#ifdef SS_LEAFBATCH
-        T.pend = T.cur.ownMesh;
-        return;
 #endif
         isect.accept_any_intersection(T.any);
         auto r = isect.intersect(ray(T.o, T.d, T.tmin, T.best.t), G.leafMesh[T.cur.ownMesh].as);
@@ -561,13 +539,8 @@ inline void travStep(constant Uniforms& U, Graph G, thread SSTrav& T, thread SSC
       for (uint i = 0; i < T.cur.childCount; i++) {
         if (done & (1u << i)) continue;
         COUNT(tests);
-#ifdef SS_TGBOX
-        uint bi = T.cur.childOffset + i;
-        float3 blo = G.box[bi].xyz, bhi = float3(G.box[bi].w, G.box[SS_TGBOX + bi].xy);
-#else
         device const SSChild& ch = G.children[T.cur.childOffset + i];
         float3 blo = float3(ch.center), bhi = float3(ch.hi);
-#endif
         if (slabInv(T.o, inv, blo, bhi, T.tmin, T.best.t, te) && te < pickT) {
           pick = int(i);
           pickT = te;
@@ -593,6 +566,9 @@ inline void travStep(constant Uniforms& U, Graph G, thread SSTrav& T, thread SSC
       return;
     }
     device const SSChild& c = travRecord(G, T, l);
+#ifdef SS_COUNT_UPS
+    COUNT(leaf);  // Experiment: count up moves in the leaf counter instead
+#endif
     T.o = c.s * qrot(c.q, T.o) + float3(c.t);
     T.d = c.s * qrot(c.q, T.d);
     T.level = l - 1;
@@ -653,10 +629,6 @@ inline void travStep(constant Uniforms& U, Graph G, thread SSTrav& T, thread SSC
   bool descend = rem >= K && !(own && rem < U.leafLevels);
   if (own && n.ownMesh != ~0u && slabInv(ol, inv, float3(n.ownLo), float3(n.ownHi), T.tmin, T.best.t, te)) {
     COUNT(leaf);
-#ifdef SS_NO_LEAF
-    if (T.any) T.sp = 0;
-    return;
-#endif
     isect.accept_any_intersection(T.any);
     auto r = isect.intersect(ray(ol, dl, T.tmin, T.best.t), G.leafMesh[n.ownMesh].as);
     if (r.type == intersection_type::triangle) {
@@ -700,14 +672,7 @@ inline bool traceGraphCompact(constant Uniforms& U, Graph G, float3 o, float3 d,
   isect.assume_geometry_type(geometry_type::triangle);
   isect.force_opacity(forced_opacity::opaque);
   travBegin(U, G, T, o, d, tmin, tmax, any);
-#ifdef SS_LEAFBATCH
-  for (int guard = 0; T.sp > 0 && guard < 100000; guard++) {
-    if (T.pend != ~0u) travLeaf(U, G, T, isect);
-    else travStep(U, G, T, cnt, isect);
-  }
-#else
   for (int guard = 0; T.sp > 0 && guard < 100000; guard++) travStep(U, G, T, cnt, isect);
-#endif
   best = T.best;
   return T.found;
 }
@@ -1431,26 +1396,12 @@ kernel void pathTracePersistent(constant Uniforms& U [[buffer(0)]],
                                 device atomic_uint* stats [[buffer(21)]],
 #endif
                                 device atomic_uint* work [[buffer(22)]]
-#ifdef SS_TGBOX
-                                , uint tid [[thread_index_in_threadgroup]], uint tgSize [[threads_per_threadgroup]]
-#endif
                                 ) {
   Mesh M = {positions, normals, indices, triRep, colors, geom};
 #ifdef SS_STATS
   Graph G = {nodes, children, stateIndex, roots, leafMesh, surfels, stats};
 #else
   Graph G = {nodes, children, stateIndex, roots, leafMesh, surfels};
-#endif
-#ifdef SS_TGBOX
-  // Box i as (lo.xyz, hi.x) at i and (hi.yz, -, -) at SS_TGBOX + i: 24 bytes of the 32 used per child
-  threadgroup float4 box[2 * SS_TGBOX];
-  for (uint i = tid; i < SS_TGBOX; i += tgSize) {
-    device const SSChild& ch = children[i];
-    box[i] = float4(float3(ch.center), ch.hi[0]);
-    box[SS_TGBOX + i] = float4(ch.hi[1], ch.hi[2], 0, 0);
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  G.box = box;
 #endif
   const uint pixels = U.size.x * U.size.y, total = pixels * U.samples;
 
@@ -1481,21 +1432,9 @@ kernel void pathTracePersistent(constant Uniforms& U [[buffer(0)]],
   for (uint guard = 0; guard < 100000000; guard++) {
     // Traverse until enough lanes have finished their ray to be worth refilling together
     for (;;) {
-#ifdef SS_LEAFBATCH
-      // Lanes with a parked hardware query wait until enough of the group has one, then all run together
-      bool parked = Q.pend != ~0u;
-      bool trav = Q.sp > 0 && !parked;
-      uint busy = simd_sum(trav ? 1u : 0u), want = simd_sum(parked ? 1u : 0u);
-      if (want > 0 && (want >= SS_LEAFBATCH || busy == 0)) {
-        if (parked) travLeaf(U, G, Q, isect);
-        continue;
-      }
-      uint ready = simd_sum(Q.sp == 0 && !exhausted ? 1u : 0u);
-#else
       bool trav = Q.sp > 0;
       uint busy = simd_sum(trav ? 1u : 0u);
       uint ready = simd_sum(!trav && !exhausted ? 1u : 0u);
-#endif
       if (busy == 0 || ready >= SS_REFILL) break;
 #ifdef SS_STATS
       if (simd_is_first()) atomic_fetch_add_explicit(&G.stats[5], 32u, memory_order_relaxed);
@@ -1594,7 +1533,9 @@ kernel void pathTracePersistent(constant Uniforms& U [[buffer(0)]],
                 if (cosO > 0) {
                   float3 f = diffuse * (cosO / M_PI_F);
                   if (h.ground) f *= (1 - Fi) * (1 - fresnelDielectric(cosO, U.plasticEta)) / (U.plasticEta * U.plasticEta);
+#ifndef SS_NO_SUN
                   sunPending = true;
+#endif
                   sunO = h.p + h.ng * (dot(h.ng, wo) > 0 ? sideEps : -sideEps);
                   sunEps = sideEps;
                   sunC = T * f * U.sunIrradiance.xyz;
@@ -1627,7 +1568,9 @@ kernel void pathTracePersistent(constant Uniforms& U [[buffer(0)]],
                 else T /= q;
               }
               if (alive) {
+#ifndef SS_NO_BOUNCE
                 cont = true;
+#endif
                 o = h.p + h.ng * (dot(h.ng, wo) > 0 ? sideEps : -sideEps);
                 d = wo;
                 tmin = sideEps;
@@ -1699,7 +1642,11 @@ kernel void pathTracePersistent(constant Uniforms& U [[buffer(0)]],
       qd = shadow ? U.sunDir.xyz : d;
       float qt = shadow ? sunEps : tmin;
       groundBlocks = shadow && groundDiskBlocks(U, qo, qd, qt);
+#ifdef SS_SHADOW_CLOSEST
+      travBegin(U, G, Q, qo, qd, qt, INFINITY, false);  // Ablation: shadow rays find the closest hit
+#else
       travBegin(U, G, Q, qo, qd, qt, INFINITY, shadow);
+#endif
       if (groundBlocks) Q.sp = 0;
     }
   }

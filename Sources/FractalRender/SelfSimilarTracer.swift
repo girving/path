@@ -466,13 +466,6 @@ public final class SelfSimilarTracer: @unchecked Sendable {
         if ProcessInfo.processInfo.environment["SS_LITE"] != nil {
           precondition(fan <= 8 && childData.count < 1 << 24, "stackless traversal needs at most 8 children per node")
           macros["SS_LITE"] = NSNumber(value: 1)
-          if let b = ProcessInfo.processInfo.environment["SS_LEAFBATCH"].flatMap({ Int($0) }) {
-            macros["SS_LEAFBATCH"] = NSNumber(value: b)
-          }
-          // Experiment: child boxes in threadgroup memory when they fit
-          if ProcessInfo.processInfo.environment["SS_TGBOX"] != nil && persistent && childData.count * 32 <= 32768 {
-            macros["SS_TGBOX"] = NSNumber(value: childData.count)
-          }
         }
         macros["SS_FRAMES"] = NSNumber(value: min(64, depth + 2))
       }
