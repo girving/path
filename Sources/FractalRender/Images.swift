@@ -59,15 +59,19 @@ public struct FloatImage: Sendable {
                    decode: nil, shouldInterpolate: false, intent: .defaultIntent)!
   }
 
-  /// Write 8 bit sRGB (already tonemapped) as PNG
-  public func writePNG(_ url: URL) throws {
+  /// 8 bit sRGB image of already tonemapped pixels
+  public func srgbImage() -> CGImage {
     var bytes = [UInt8](repeating: 255, count: width * height * 4)
     for (i, p) in pixels.enumerated() {
       for c in 0..<3 { bytes[4 * i + c] = UInt8(max(0, min(255, (p[c] * 255 + 0.5).rounded(.down)))) }
     }
-    let image = cgImage(Data(bytes), bitsPerComponent: 8, bytesPerPixel: 4, float: false, alpha: .noneSkipLast,
-                        linear: false)
-    try write(image, url, type: UTType.png.identifier)
+    return cgImage(Data(bytes), bitsPerComponent: 8, bytesPerPixel: 4, float: false, alpha: .noneSkipLast,
+                   linear: false)
+  }
+
+  /// Write 8 bit sRGB (already tonemapped) as PNG
+  public func writePNG(_ url: URL) throws {
+    try write(srgbImage(), url, type: UTType.png.identifier)
   }
 
   func write(_ image: CGImage, _ url: URL, type: String) throws {

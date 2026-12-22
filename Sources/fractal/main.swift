@@ -144,6 +144,11 @@ do {
       print("\(s.name): \(what), \(s.width)x\(s.height)")
     }
 
+  case "gallery":
+    // The README gallery: fractal gallery [-o images/gallery.jpg] [--width 1920] [--spp 1024]
+    try writeGallery(to: URL(fileURLWithPath: opts.flags["o"] ?? "images/gallery.jpg"),
+                     width: opts.int("width") ?? 1920, spp: opts.int("spp") ?? 1024)
+
   case "geometry":
     var p = scene(opts.positional.first).surface
     if opts.positional.count > 1 {
