@@ -57,11 +57,25 @@ public struct OrbitCamera: Sendable {
     distance = depth
   }
 
-  /// Put the pivot behind the surface at the view center (depth s), at 1.5 s, like the center of a globe
-  /// whose near side is what we touch. Surface points in front of the pivot move with a drag; ones at its
-  /// depth sit on the globe's limb, where a drag can't carry them outward; ones behind it move against it.
-  public mutating func pivotBehind(surfaceDepth s: Double) {
-    repivot(depth: 1.5 * s)
+  /// Start a drag at view point p, first choosing its pivot. `hit` is the distance along the touch ray to the
+  /// surface there, and `centerDepth` the view depth of the surface at the view center, if any.
+  ///
+  /// The pivot is the center of a globe whose near side is what we touch: a rotation about it moves points on
+  /// the near side of their sphere about it (as seen from the eye) with the finger, and points on the far side
+  /// against it. So it goes behind both the center surface (1.5 times its depth) and the touched point, far
+  /// enough that the touched point is well on the near side of its sphere: at view depth t and lateral offset
+  /// L, the near side is (D - t) t > L², and we ask for twice that. Then the touched point and everything in
+  /// front of it move with the finger; only what lies beyond the pivot, such as distant ground, moves against.
+  public mutating func beginDrag(at p: SIMD2<Double>, in size: SIMD2<Double>, hit: Double?,
+                                 centerDepth: Double?) -> Grab {
+    var depth = centerDepth.map { 1.5 * $0 } ?? distance
+    if let hit, hit > 0 {
+      let x = hit * ray(p, in: size)
+      let t = -x.z, lateral2 = x.x * x.x + x.y * x.y
+      depth = max(depth, 1.5 * t, t + 2 * lateral2 / t)
+    }
+    repivot(depth: depth)
+    return grab(at: p, in: size, hit: hit)
   }
 
   /// Zoom by scaling the camera and pivot about the surface point at the view center (depth s): the camera
@@ -116,8 +130,7 @@ public struct OrbitCamera: Sendable {
     if simd_length(q - center) >= radius {
       return Grab(size: size, offset: q - center, depth: -q.z)
     }
-    let behind = -q.z > distance
-    return Grab(size: size, offset: Self.spherePoint(r, center: center, radius: radius, back: behind), depth: -q.z)
+    return Grab(size: size, offset: Self.spherePoint(r, center: center, radius: radius, back: false), depth: -q.z)
   }
 
   /// Where the ray from the eye with direction r meets the sphere (as an offset from its center); off the
@@ -155,11 +168,31 @@ public struct OrbitCamera: Sendable {
   /// Move the held point by `delta` points (y down) by rotating the scene about the pivot
   public mutating func drag(_ g: inout Grab, by delta: SIMD2<Double>) {
     let w = dragRotation(g, delta: delta)
-    let angle = simd_length(w)
+    var angle = simd_length(w)
     guard angle > 0 else { return }
-    let q = simd_quatd(angle: angle, axis: w / angle)
+    // Don't let a step carry the held point over the limb of its sphere onto the far side, where following
+    // the finger would turn the scene backwards
+    let center = SIMD3<Double>(0, 0, -distance)
+    func near(_ a: SIMD3<Double>) -> Bool { simd_dot(a, a + center) < 0 }
+    if near(g.offset) {
+      for _ in 0..<12 where !near(simd_quatd(angle: angle, axis: w / simd_length(w)).act(g.offset)) { angle /= 2 }
+    }
+    let q = simd_quatd(angle: angle, axis: w / simd_length(w))
     g.offset = q.act(g.offset)
     rotation = simd_normalize(rotation * q.inverse)
+    // Near the limb a drag can barely move the held point, so a long drag would stall there. Slide the held
+    // point along its sphere toward the eye instead, so the drag keeps turning the scene the same way.
+    let limb = cos(80 * Double.pi / 180), target = cos(70 * Double.pi / 180)
+    func facing(_ a: SIMD3<Double>) -> Double { -simd_dot(a, a + center) / (simd_length(a) * simd_length(a + center)) }
+    if facing(g.offset) < limb {
+      let a = g.offset, toEye = simd_length(a) * SIMD3<Double>(0, 0, 1)
+      var lo = 0.0, hi = 1.0
+      for _ in 0..<20 {
+        let m = (lo + hi) / 2
+        if facing(simd_length(a) * simd_normalize(a + m * (toEye - a))) < target { lo = m } else { hi = m }
+      }
+      g.offset = simd_length(a) * simd_normalize(a + hi * (toEye - a))
+    }
   }
 
   /// Pan so that a point at the given view-axis depth follows a drag of (dx, dy) points (y down)

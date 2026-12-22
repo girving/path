@@ -282,8 +282,10 @@ public final class FractalView: MTKView, MTKViewDelegate {
     renderer.encodeTonemap(cb, acc: shown, texture: drawable.texture, key: ex.scale, logAverage: 1, white: ex.white)
     cb.present(drawable)
     inFlight += 1
+    let name = scene.name
     cb.addCompletedHandler { cb in
       let gpu = cb.gpuEndTime - cb.gpuStartTime
+      if let e = cb.error { print("\(name): GPU error: \(e)"); FractalView.perfLogger.error("\(name, privacy: .public): GPU error: \(String(describing: e), privacy: .public)") }
       Task { @MainActor in
         self.inFlight -= 1
         self.statGPU.append(gpu)
@@ -371,12 +373,11 @@ public final class FractalView: MTKView, MTKViewDelegate {
   /// Start grabbing whatever is under view point p (points, y down)
   func beginGrab(at p: SIMD2<Double>) {
     zoomDepth = nil  // The camera moves, so a zoom anchor from before is stale
-    if let s = centerDepth() { orbit.pivotBehind(surfaceDepth: s) }
     let size = viewSize
     let dir = orbit.rotation.act(orbit.ray(p, in: size))
     let cam = orbit.camera
     let hit = renderer?.pick(camera: cam, origin: cam.origin, direction: dir)
-    grab = orbit.grab(at: p, in: size, hit: hit)
+    grab = orbit.beginDrag(at: p, in: size, hit: hit, centerDepth: centerDepth())
     lastPan = p
   }
 

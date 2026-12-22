@@ -1,4 +1,4 @@
-// path: the poster fractals on iPhone. Chrome style tabs along the top pick a scene; each tab is a
+// path: the poster fractals on iPhone. A scene menu in the top left corner picks a scene; each scene is a
 // progressive path traced FractalView (Sources/FractalViewer, shared with the Mac viewer). One finger orbits,
 // two fingers pan, pinch zooms, twist rolls, double tap resets to the poster camera.
 
@@ -13,10 +13,12 @@ struct PathApp: App {
   }
 }
 
-/// Keeps a view per visited tab, and the renderers (geometry and GPU memory) of only the last few
+/// Keeps a view per visited scene, and the renderers (geometry and GPU memory) of only the last few
 @MainActor @Observable
 final class Views {
-  var selected: String = Posters.gallery[0].name
+  /// The last scene shown (or `-scene <name>` at launch)
+  var selected: String = UserDefaults.standard.string(forKey: "scene").flatMap { Posters.named($0)?.name }
+    ?? Posters.gallery[0].name
   private var views: [String: FractalView] = [:]
   private var recent: [String] = []
   let keepRenderers = 2
@@ -30,11 +32,12 @@ final class Views {
 
   func select(_ name: String) {
     selected = name
+    UserDefaults.standard.set(name, forKey: "scene")
     recent.removeAll { $0 == name }
     recent.insert(name, at: 0)
     let kept = recent.prefix(keepRenderers)
     for (n, v) in views where !kept.contains(n) { v.releaseRenderer() }
-    SurfaceCache.shared.keep(only: Set(kept.compactMap { Posters.named($0)?.geometryKey }))
+    SurfaceCache.shared.keep(only: kept.compactMap { Posters.named($0) })
   }
 }
 
@@ -44,51 +47,38 @@ func displayName(_ name: String) -> String {
 
 struct ContentView: View {
   @State var views = Views()
-  let strip = Color(white: 0.13)
-  let active = Color(white: 0.3)
 
   var body: some View {
-    VStack(spacing: 0) {
-      tabs
-      RenderView(view: views.view(views.selected))
-        .ignoresSafeArea(edges: .bottom)
-    }
-    .background(strip)
-    .preferredColorScheme(.dark)
-    .onAppear { views.select(views.selected) }
+    RenderView(view: views.view(views.selected))
+      .ignoresSafeArea()
+      .overlay(alignment: .topLeading) { sceneMenu.padding(.leading, 16).padding(.top, 4) }
+      .background(.black)
+      .preferredColorScheme(.dark)
+      .statusBarHidden()
+      .onAppear { views.select(views.selected) }
   }
 
-  var tabs: some View {
-    ScrollViewReader { proxy in
-      ScrollView(.horizontal, showsIndicators: false) {
-        HStack(alignment: .bottom, spacing: 2) {
-          ForEach(Posters.gallery, id: \.name) { scene in
-            let on = scene.name == views.selected
-            Text(displayName(scene.name))
-              .font(.system(size: 13, weight: on ? .semibold : .regular))
-              .foregroundStyle(on ? .white : Color(white: 0.7))
-              .lineLimit(1)
-              .padding(.horizontal, 14)
-              .padding(.vertical, 8)
-              .background(UnevenRoundedRectangle(topLeadingRadius: 9, topTrailingRadius: 9)
-                .fill(on ? active : Color(white: 0.19)))
-              .contentShape(Rectangle())
-              .onTapGesture {
-                views.select(scene.name)
-                withAnimation { proxy.scrollTo(scene.name, anchor: .center) }
-              }
-              .id(scene.name)
-          }
-        }
-        .padding(.horizontal, 8)
-        .padding(.top, 4)
+  /// The current scene's name in a small glass capsule; tapping it lists every scene
+  var sceneMenu: some View {
+    Menu {
+      Picker("Scene", selection: Binding(get: { views.selected }, set: { views.select($0) })) {
+        ForEach(Posters.gallery, id: \.name) { Text(displayName($0.name)).tag($0.name) }
       }
-      .overlay(alignment: .bottom) { active.frame(height: 2) }
+    } label: {
+      HStack(spacing: 5) {
+        Text(displayName(views.selected))
+        Image(systemName: "chevron.down").font(.system(size: 10, weight: .bold))
+      }
+      .font(.system(size: 14, weight: .semibold))
+      .foregroundStyle(.white)
+      .padding(.horizontal, 12)
+      .padding(.vertical, 7)
+      .glassEffect(.regular.interactive(), in: .capsule)
     }
   }
 }
 
-/// Hosts the selected FractalView; views persist across tab switches so their camera and samples survive
+/// Hosts the selected FractalView; views persist across scene switches so their camera and samples survive
 struct RenderView: UIViewRepresentable {
   let view: FractalView
 
