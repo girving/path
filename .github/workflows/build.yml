@@ -11,7 +11,18 @@ jobs:
         # Explicit bash adds -o pipefail, so a failing command piped into grep or tail still fails the step
         shell: bash
     steps:
-      - uses: actions/checkout@v5
+      - name: Check out
+        # The repository uses SHA-256 object names, which actions/checkout can't fetch into the SHA-1
+        # repository it initializes ("couldn't find remote ref"), so fetch the pushed ref by hand
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          git init --quiet --object-format=sha256 .
+          git remote add origin "https://github.com/$GITHUB_REPOSITORY"
+          auth="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64)"
+          git -c http.extraheader="$auth" fetch --quiet --depth 1 origin "$GITHUB_REF"
+          git checkout --quiet --detach FETCH_HEAD
+          git log -1 --format='%H %s'
       - name: Report toolchain and GPU
         # Hosted Mac runners are virtual machines with a paravirtualized GPU. Whether it offers Metal ray
         # tracing decides if the render regression tests run or skip, so log what we got.
