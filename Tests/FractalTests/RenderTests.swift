@@ -41,14 +41,8 @@ let frames: [Frame] = [
   posterFrame("koch-side", drop: 3),
   posterFrame("gosper-front", drop: 3),
   posterFrame("gosper-side", drop: 2),
-  {
-    var camera = Camera(origin: SIMD3(6.6, -4.8, 4.6), target: SIMD3(0, 0, 1.25))
-    camera.fov = 40
-    var settings = RenderSettings(camera: camera, sunDirection: SIMD3(-0.55, 0.75, 0.42), material: .ruby,
-                                  maxDepth: 48)
-    settings.groundDiffuse = 0.3
-    return Frame(name: "sphereflake", surface: { sphereFlakeSurface(levels: 3, radius: 1) }, settings: settings)
-  }(),
+  Frame(name: "sphereflake", surface: { sphereFlakeSurface(levels: 3, radius: 1) },
+        settings: RenderSettings(scene: Posters.sphereFlake)),
 ]
 
 let frameWidth = 160, frameHeight = 120, frameSamples = 32

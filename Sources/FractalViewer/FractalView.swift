@@ -130,7 +130,7 @@ public final class FractalView: MTKView, MTKViewDelegate {
     Task.detached(priority: .userInitiated) {
       do {
         let start = Date()
-        let surface = SurfaceCache.shared.surface(scene.surface)
+        let surface = SurfaceCache.shared.surface(scene)
         let r = try Renderer(surface: surface, settings: RenderSettings(scene: scene))
         let t = Date().timeIntervalSince(start)
         await MainActor.run {

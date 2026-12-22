@@ -28,20 +28,13 @@ public struct RenderSettings: Sendable {
   public var sunTint = SIMD3<Double>(1, 1, 1)
   public var skyTint = SIMD3<Double>(1, 1, 1)
 
-  public init(camera: Camera, sunDirection: SIMD3<Double>, material: Material, maxDepth: Int) {
-    self.camera = camera
-    sunSky = SunSky(sunDirection: sunDirection)
-    self.material = material
-    colorSeed = 1
-    self.maxDepth = maxDepth
-  }
-
   public init(scene: PosterScene) {
     camera = scene.camera
     sunSky = SunSky(sunDirection: scene.sunDirection)
     material = scene.material
     colorSeed = scene.colorSeed
     maxDepth = scene.maxDepth
+    groundDiffuse = scene.groundDiffuse
   }
 }
 

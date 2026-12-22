@@ -56,7 +56,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
   func applicationDidFinishLaunching(_ n: Notification) {
     NSWindow.allowsAutomaticWindowTabbing = true
-    for scene in Posters.all {
+    for scene in Posters.gallery {
       let w = NSWindow(contentRect: NSRect(x: 100, y: 100, width: 1200, height: 900),
                        styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
       w.title = scene.name

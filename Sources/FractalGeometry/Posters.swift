@@ -33,6 +33,18 @@ public struct PosterScene: Sendable {
   public var maxDepth = 10
   /// Reference render in ../renders, at its own resolution
   public var reference: String
+  /// A sphere flake of this many levels instead of the fractal surface (which is then unused)
+  public var sphereFlakeLevels: Int? = nil
+  public var groundDiffuse = 0.1
+
+  /// Identifies the geometry, for sharing it between scenes
+  public var geometryKey: String { sphereFlakeLevels.map { "sphereflake-\($0)" } ?? surface.key }
+}
+
+/// The scene's geometry: its fractal surface, or its sphere flake
+public func buildSceneSurface(_ s: PosterScene) -> Surface {
+  if let levels = s.sphereFlakeLevels { return sphereFlakeSurface(levels: levels, radius: 1) }
+  return buildSurface(s.surface)
 }
 
 /// render-dragon's camera pullback: move the origin away from the target by a fraction of their distance
@@ -130,5 +142,20 @@ public enum Posters {
     return scenes
   }()
 
-  public static func named(_ name: String) -> PosterScene? { all.first { $0.name == name } }
+  /// Haines' sphere flake in translucent ruby, lit from low behind so the balls glow
+  public static let sphereFlake: PosterScene = {
+    var camera = Camera(origin: SIMD3(6.6, -4.8, 4.6), target: SIMD3(0, 0, 1.25))
+    camera.fov = 40
+    var s = PosterScene(name: "sphere-flake", surface: SurfaceParams(type: .koch, level: 0), camera: camera,
+                        sunDirection: SIMD3(-0.55, 0.75, 0.42), material: .ruby, width: 6000, height: 4500,
+                        maxDepth: 48, reference: "")
+    s.sphereFlakeLevels = 6
+    s.groundDiffuse = 0.3
+    return s
+  }()
+
+  /// Everything the viewers show: the posters, then scenes without a Mitsuba reference
+  public static let gallery: [PosterScene] = all + [sphereFlake]
+
+  public static func named(_ name: String) -> PosterScene? { gallery.first { $0.name == name } }
 }

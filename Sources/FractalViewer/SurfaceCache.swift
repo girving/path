@@ -8,18 +8,19 @@ public final class SurfaceCache: @unchecked Sendable {
   private var pending: [String: NSCondition] = [:]
   private let lock = NSLock()
 
-  public func surface(_ p: SurfaceParams) -> Surface {
+  public func surface(_ scene: PosterScene) -> Surface {
+    let key = scene.geometryKey
     lock.lock()
-    if let s = cache[p.key] {
+    if let s = cache[key] {
       lock.unlock()
       return s
     }
-    if let c = pending[p.key] {
+    if let c = pending[key] {
       lock.unlock()
       c.lock()
       while true {
         lock.lock()
-        if let s = cache[p.key] {
+        if let s = cache[key] {
           lock.unlock()
           c.unlock()
           return s
@@ -29,12 +30,12 @@ public final class SurfaceCache: @unchecked Sendable {
       }
     }
     let c = NSCondition()
-    pending[p.key] = c
+    pending[key] = c
     lock.unlock()
-    let s = buildSurface(p)
+    let s = buildSceneSurface(scene)
     lock.lock()
-    cache[p.key] = s
-    pending[p.key] = nil
+    cache[key] = s
+    pending[key] = nil
     lock.unlock()
     c.lock()
     c.broadcast()
@@ -42,7 +43,7 @@ public final class SurfaceCache: @unchecked Sendable {
     return s
   }
 
-  /// Drop cached geometry, keeping only the given surfaces (to bound memory on iPhone)
+  /// Drop cached geometry except the given geometry keys (to bound memory on iPhone)
   public func keep(only keys: Set<String>) {
     lock.lock()
     cache = cache.filter { keys.contains($0.key) }

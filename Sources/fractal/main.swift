@@ -63,9 +63,9 @@ func scene(_ name: String?) -> PosterScene {
 /// Geometry cache shared by scenes with identical surfaces
 nonisolated(unsafe) var surfaces: [String: Surface] = [:]
 func surface(_ s: PosterScene) -> Surface {
-  if let c = surfaces[s.surface.key] { return c }
-  let built = buildSurface(s.surface)
-  surfaces[s.surface.key] = built
+  if let c = surfaces[s.geometryKey] { return c }
+  let built = buildSceneSurface(s)
+  surfaces[s.geometryKey] = built
   return built
 }
 
@@ -357,22 +357,26 @@ do {
     print("wrote \(out)")
 
   case "sphereflake":
-    // Sphere flake in translucent ruby: fractal sphereflake [--levels 6] [--width 2000] [--height 1500] [--spp 256]
-    let levels = opts.int("levels") ?? 6
+    // The gallery's ruby sphere flake, with overrides: fractal sphereflake [--levels 6] [--width 2000] [--height 1500]
+    // [--spp 256] [--cx --cy --cz camera] [--tz target height] [--fov] [--sx --sy --sz sun] [--ground] [--tessellated 1]
+    var s = Posters.sphereFlake
+    let levels = opts.int("levels") ?? s.sphereFlakeLevels!
     let w = opts.int("width") ?? 2000, h = opts.int("height") ?? 1500
     let start = Date()
     let surf = sphereFlakeSurface(levels: levels, radius: 1, analytic: opts.flags["tessellated"] == nil)
     log(String(format: "sphere flake: %d balls, %.2f s", surf.patchCount, Date().timeIntervalSince(start)))
-    var camera = Camera(origin: SIMD3(opts.double("cx") ?? 5.2, opts.double("cy") ?? -4.0, opts.double("cz") ?? 2.6),
-                        target: SIMD3(0, 0, opts.double("tz") ?? 1.0))
-    camera.fov = opts.double("fov") ?? 40
-    var settings = RenderSettings(camera: camera, sunDirection: SIMD3(opts.double("sx") ?? -0.5, opts.double("sy") ?? -0.25, opts.double("sz") ?? 1),
-                                  material: .ruby, maxDepth: opts.int("max-depth") ?? 48)
-    settings.groundDiffuse = opts.double("ground") ?? 0.5
-    let renderer = try Renderer(surface: surf, settings: settings)
+    let c = s.camera
+    s.camera.origin = SIMD3(opts.double("cx") ?? c.origin.x, opts.double("cy") ?? c.origin.y, opts.double("cz") ?? c.origin.z)
+    s.camera.target.z = opts.double("tz") ?? c.target.z
+    s.camera.fov = opts.double("fov") ?? c.fov
+    let sun = s.sunDirection
+    s.sunDirection = SIMD3(opts.double("sx") ?? sun.x, opts.double("sy") ?? sun.y, opts.double("sz") ?? sun.z)
+    s.groundDiffuse = opts.double("ground") ?? s.groundDiffuse
+    if let d = opts.int("max-depth") { s.maxDepth = d }
+    let renderer = try Renderer(surface: surf, settings: RenderSettings(scene: s))
     renderer.seed = UInt32(opts.int("seed") ?? 0)
     let t0 = Date()
-    let acc = renderer.render(camera: camera, fullWidth: w, fullHeight: h, width: w, height: h,
+    let acc = renderer.render(camera: s.camera, fullWidth: w, fullHeight: h, width: w, height: h,
                               samples: opts.int("spp") ?? 256)
     let image = FloatImage(width: w, height: h, pixels: acc.pixels())
     log(String(format: "rendered %dx%d in %.2f s", w, h, Date().timeIntervalSince(t0)))

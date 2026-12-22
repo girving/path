@@ -16,7 +16,7 @@ struct PathApp: App {
 /// Keeps a view per visited tab, and the renderers (geometry and GPU memory) of only the last few
 @MainActor @Observable
 final class Views {
-  var selected: String = Posters.all[0].name
+  var selected: String = Posters.gallery[0].name
   private var views: [String: FractalView] = [:]
   private var recent: [String] = []
   let keepRenderers = 2
@@ -34,7 +34,7 @@ final class Views {
     recent.insert(name, at: 0)
     let kept = recent.prefix(keepRenderers)
     for (n, v) in views where !kept.contains(n) { v.releaseRenderer() }
-    SurfaceCache.shared.keep(only: Set(kept.compactMap { Posters.named($0)?.surface.key }))
+    SurfaceCache.shared.keep(only: Set(kept.compactMap { Posters.named($0)?.geometryKey }))
   }
 }
 
@@ -62,7 +62,7 @@ struct ContentView: View {
     ScrollViewReader { proxy in
       ScrollView(.horizontal, showsIndicators: false) {
         HStack(alignment: .bottom, spacing: 2) {
-          ForEach(Posters.all, id: \.name) { scene in
+          ForEach(Posters.gallery, id: \.name) { scene in
             let on = scene.name == views.selected
             Text(displayName(scene.name))
               .font(.system(size: 13, weight: on ? .semibold : .regular))
