@@ -56,6 +56,31 @@ public final class FractalView: MTKView, MTKViewDelegate {
   /// Samples before any pixel may retire
   public var adaptiveMinSamples = 32
 
+  /// A pass split into bands: the next band to trace (0: none pending), how many, and the pass's arguments
+  var band = 0, bands = 1, bandSamples = 1, bandGBuffer = false
+  /// Most bands a pass is split into
+  public var maxBands = 8
+
+  /// Commit a frame's command buffer, counting it in flight; refining frames' GPU times steer pathScale, unless
+  /// a drag cancelled their work
+  func commitRefine(_ cb: MTLCommandBuffer, renderer: Renderer, refining: Bool = true) {
+    inFlight += 1
+    let name = scene.name
+    let epoch = renderer.epoch
+    cb.addCompletedHandler { cb in
+      let gpu = cb.gpuEndTime - cb.gpuStartTime
+      if let e = cb.error { print("\(name): GPU error: \(e)"); FractalView.perfLogger.error("\(name, privacy: .public): GPU error: \(String(describing: e), privacy: .public)") }
+      Task { @MainActor in
+        self.inFlight -= 1
+        self.statGPU.append(gpu)
+        if refining && gpu > 0 && renderer.epoch == epoch {
+          self.pathScale = min(8, max(0.02, self.pathScale * min(1.25, max(0.5, self.refineFrameTime / gpu))))
+        }
+      }
+    }
+    cb.commit()
+  }
+
   /// Whether the still image needs no more samples: every pixel converged, or maxSamples reached
   func refineDone(_ acc: Renderer.Accumulator) -> Bool {
     acc.samples >= maxSamples || (acc.adaptive.map { $0.updatedAt > 0 && $0.activeCount == 0 } ?? false)
@@ -186,6 +211,7 @@ public final class FractalView: MTKView, MTKViewDelegate {
 
   public func cameraChanged() {
     lastMove = Date()
+    if !moving { renderer?.cancel() }  // Skip refine work still queued on the GPU
     moving = true
   }
 
@@ -228,13 +254,14 @@ public final class FractalView: MTKView, MTKViewDelegate {
     if moving && Date().timeIntervalSince(lastMove) > 0.15 {
       moving = false
       full?.reset()
+      band = 0
       shownSamples = -1
     }
     // A converged image that is already on screen needs no more work
-    if !moving, let full, full.width == w, full.height == h, refineDone(full), shownSamples == full.samples {
+    if !moving, band == 0, let full, full.width == w, full.height == h, refineDone(full),
+       shownSamples == full.samples {
       return
     }
-    guard let drawable = currentDrawable else { return }
     let camera = orbit.camera
     let cb = renderer.makeCommandBuffer()
     if denoiser == nil {
@@ -278,19 +305,44 @@ public final class FractalView: MTKView, MTKViewDelegate {
         fullOut = renderer.makeAccumulator(width: w, height: h)
       }
       acc = full!
-      if !refineDone(acc) {
-        // Grow samples per frame as the image settles, but keep each frame near pathsPerFrame (over the pixels
-        // still converging) so that the view stays responsive when the next drag starts
-        let paths = Int(Double(pathsPerFrame) * pathScale)
-        let budget = max(1, paths / max(1, acc.adaptive?.activeCount ?? (w * h)))
-        let n = min(maxSamples - acc.samples, acc.samples < 4 ? 1 : min(budget, acc.samples / 4))
-        renderer.encode(cb, camera: camera, fullWidth: w, fullHeight: h, acc: acc, samples: n,
-                        gbuffer: acc.samples == 0 ? fullG : nil)
-        // Retire converged pixels: first after adaptiveMinSamples, then every eighth of the samples so far
-        if let a = acc.adaptive, let ex = exposure, acc.samples >= adaptiveMinSamples,
-           acc.samples - a.updatedAt >= max(8, acc.samples / 8) {
-          renderer.encodeAdaptiveUpdate(cb, acc: acc, key: ex.scale, white: ex.white, threshold: adaptiveThreshold)
+      var passDone = false
+      if band > 0 {
+        // The next band of a pass split over several frames
+        renderer.encode(cb, camera: camera, fullWidth: w, fullHeight: h, acc: acc, samples: bandSamples,
+                        gbuffer: bandGBuffer ? fullG : nil, band: (band, bands), cancellable: true)
+        band += 1
+        if band == bands {
+          band = 0
+          passDone = true
         }
+      } else if !refineDone(acc) {
+        // Grow samples per frame as the image settles, but keep each frame near pathsPerFrame (over the pixels
+        // still converging) so that the view stays responsive when the next drag starts. When even one sample
+        // of every pixel is too much for a frame, split the pass into bands traced in successive frames.
+        let paths = Double(pathsPerFrame) * pathScale
+        let perPixel = paths / Double(max(1, acc.adaptive?.activeCount ?? (w * h)))
+        var n = min(maxSamples - acc.samples, acc.samples < 4 ? 1 : min(max(1, Int(perPixel)), acc.samples / 4))
+        if perPixel < 1 {
+          n = 1
+          bands = min(maxBands, Int((1 / perPixel).rounded(.up)))
+        } else {
+          bands = 1
+        }
+        bandSamples = n
+        bandGBuffer = acc.samples == 0
+        renderer.encode(cb, camera: camera, fullWidth: w, fullHeight: h, acc: acc, samples: n,
+                        gbuffer: bandGBuffer ? fullG : nil, band: (0, bands), cancellable: true)
+        if bands > 1 { band = 1 } else { passDone = true }
+      }
+      // Retire converged pixels: first after adaptiveMinSamples, then every eighth of the samples so far
+      if passDone, let a = acc.adaptive, let ex = exposure, acc.samples >= adaptiveMinSamples,
+         acc.samples - a.updatedAt >= max(8, acc.samples / 8) {
+        renderer.encodeAdaptiveUpdate(cb, acc: acc, key: ex.scale, white: ex.white, threshold: adaptiveThreshold)
+      }
+      if band > 0 {
+        // Mid pass: the image is inconsistent until the last band, so keep the last frame on screen
+        commitRefine(cb, renderer: renderer)
+        return
       }
       shown = acc
       if denoise && acc.samples < handoffSamples {
@@ -305,21 +357,13 @@ public final class FractalView: MTKView, MTKViewDelegate {
       exposure = estimateExposure(acc)
     }
     let ex = exposure ?? (scale: 3, white: 20)
+    guard let drawable = currentDrawable else {
+      commitRefine(cb, renderer: renderer, refining: !moving && acc.samples >= 4)
+      return
+    }
     renderer.encodeTonemap(cb, acc: shown, texture: drawable.texture, key: ex.scale, logAverage: 1, white: ex.white)
     cb.present(drawable)
-    inFlight += 1
-    let name = scene.name
-    let refining = !moving && acc.samples >= 4
-    cb.addCompletedHandler { cb in
-      let gpu = cb.gpuEndTime - cb.gpuStartTime
-      if let e = cb.error { print("\(name): GPU error: \(e)"); FractalView.perfLogger.error("\(name, privacy: .public): GPU error: \(String(describing: e), privacy: .public)") }
-      Task { @MainActor in
-        self.inFlight -= 1
-        self.statGPU.append(gpu)
-        if refining && gpu > 0 { self.pathScale = min(8, max(0.05, self.pathScale * min(1.25, max(0.5, self.refineFrameTime / gpu)))) }
-      }
-    }
-    cb.commit()
+    commitRefine(cb, renderer: renderer, refining: !moving && acc.samples >= 4)
     shownSamples = moving ? -1 : acc.samples
 
     let now = Date()

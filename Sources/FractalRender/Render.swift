@@ -65,6 +65,8 @@ struct Uniforms {
   var jitter = SIMD2<Float>.zero
   var rubySigma = SIMD4<Float>.zero  // xyz absorption per unit length, w index of refraction
   var sunDisk = SIMD4<Float>.zero  // xyz radiance of the sun disk, w cosine of its angular radius
+  var band = SIMD2<UInt32>(0, 1)  // pathTrace: trace only band x of y (rows, or a slice of the adaptive list)
+  var epoch: UInt32 = 0  // pathTrace with flag 32: threads exit unless the cancel buffer still holds this
 }
 
 struct RepInfo {
@@ -134,6 +136,15 @@ public final class Renderer: @unchecked Sendable {
   let adaptiveScalePipeline, adaptiveErrorPipeline, adaptiveCompactPipeline, adaptiveArgsPipeline: MTLComputePipelineState
   /// Bound in place of a G-buffer when none is written
   let dummyBuffer: MTLBuffer
+  /// Cancellation: cancellable dispatches carry the epoch they were encoded in, and their threads exit on start
+  /// once cancel() has moved this buffer's epoch on (already running threads finish their paths)
+  let cancelBuffer: MTLBuffer
+  public private(set) var epoch: UInt32 = 0
+  /// Make every cancellable dispatch already encoded skip its remaining work
+  public func cancel() {
+    epoch &+= 1
+    cancelBuffer.contents().storeBytes(of: epoch, as: UInt32.self)
+  }
   let positions: MTLBuffer
   let normals: MTLBuffer
   let indices: MTLBuffer
@@ -225,6 +236,8 @@ public final class Renderer: @unchecked Sendable {
     adaptiveCompactPipeline = try plain("adaptiveCompact")
     adaptiveArgsPipeline = try plain("adaptiveArgs")
     dummyBuffer = device.makeBuffer(length: 32, options: .storageModePrivate)!
+    cancelBuffer = device.makeBuffer(length: 4, options: .storageModeShared)!
+    cancelBuffer.contents().storeBytes(of: UInt32(0), as: UInt32.self)
 
     // Geometry buffers
     var P: [Float] = [], N: [Float] = [], I: [UInt32] = []
@@ -721,15 +734,27 @@ public final class Renderer: @unchecked Sendable {
   }
 
   /// Encode `samples` more samples per pixel into an accumulator
+  ///
+  /// band (k, m): trace only the k-th of m bands of the pixels, so that one slow pass can be spread over several
+  /// command buffers. Band 0 does the bookkeeping (sample counts, retired pixel scaling) for the whole pass; bands
+  /// 1 ..< m must follow with the same arguments, and the accumulator is consistent only after the last one.
   public func encode(_ cb: MTLCommandBuffer, camera: Camera, fullWidth: Int, fullHeight: Int,
                      offset: SIMD2<Int> = .zero, acc: Accumulator, samples: Int, maxDepth: Int? = nil,
-                     gbuffer: GBuffer? = nil, jitter: SIMD2<Float>? = nil)
+                     gbuffer: GBuffer? = nil, jitter: SIMD2<Float>? = nil, band: (Int, Int) = (0, 1),
+                     cancellable: Bool = false)
   {
+    let continuing = band.0 > 0
     var u = uniforms(camera: camera, fullWidth: fullWidth, fullHeight: fullHeight, offset: offset, acc: acc,
                      samples: samples)
+    if continuing { u.sampleStart = UInt32(acc.samples - samples) }
+    u.band = SIMD2(UInt32(band.0), UInt32(band.1))
+    if cancellable {
+      u.flags |= 32
+      u.epoch = epoch
+    }
     if let maxDepth { u.maxDepth = UInt32(maxDepth) }
     if let gbuffer {
-      precondition(gbuffer.width == acc.width && gbuffer.height == acc.height && acc.samples == 0)
+      precondition(gbuffer.width == acc.width && gbuffer.height == acc.height && u.sampleStart == 0)
       u.flags |= 2
     }
     if let jitter {
@@ -739,7 +764,7 @@ public final class Renderer: @unchecked Sendable {
     let adaptive = acc.adaptive
     if let a = adaptive {
       u.flags |= 16
-      if a.needsClear {
+      if a.needsClear && !continuing {
         let blit = cb.makeBlitCommandEncoder()!
         blit.fill(buffer: a.half, range: 0..<a.half.length, value: 0)
         blit.endEncoding()
@@ -747,6 +772,8 @@ public final class Renderer: @unchecked Sendable {
       }
       if a.compacted {
         u.flags |= 8
+      }
+      if a.compacted && !continuing {
         // Retired pixels keep their means as the sample count grows
         var P = adaptiveParams(acc)
         P.factor = Float(acc.samples + samples) / Float(acc.samples)
@@ -760,9 +787,11 @@ public final class Renderer: @unchecked Sendable {
         e.endEncoding()
       }
     }
-    // As of the last completed update: an overcount while a newer update is in flight
-    acc.traced += (adaptive?.activeCount ?? acc.width * acc.height) * samples
-    acc.samples += samples
+    if !continuing {
+      // As of the last completed update: an overcount while a newer update is in flight
+      acc.traced += (adaptive?.activeCount ?? acc.width * acc.height) * samples
+      acc.samples += samples
+    }
     let enc = cb.makeComputeCommandEncoder()!
     enc.setComputePipelineState(pipeline)
     enc.setBytes(&u, length: MemoryLayout<Uniforms>.stride, index: 0)
@@ -779,12 +808,15 @@ public final class Renderer: @unchecked Sendable {
     enc.setBuffer(adaptive?.list ?? dummyBuffer, offset: 0, index: 15)
     enc.setBuffer(adaptive?.count ?? dummyBuffer, offset: 0, index: 16)
     enc.setBuffer(adaptive?.half ?? dummyBuffer, offset: 0, index: 17)
+    enc.setBuffer(cancelBuffer, offset: 0, index: 18)
     if let a = adaptive, a.compacted {
       enc.dispatchThreadgroups(indirectBuffer: a.args, indirectBufferOffset: 0,
                                threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
     } else {
+      // Rows of this band (the shader offsets them)
+      let rows = (acc.height * (band.0 + 1)) / band.1 - (acc.height * band.0) / band.1
       let tg = MTLSize(width: 8, height: 8, depth: 1)
-      enc.dispatchThreads(MTLSize(width: acc.width, height: acc.height, depth: 1), threadsPerThreadgroup: tg)
+      enc.dispatchThreads(MTLSize(width: acc.width, height: max(1, rows), depth: 1), threadsPerThreadgroup: tg)
     }
     enc.endEncoding()
   }

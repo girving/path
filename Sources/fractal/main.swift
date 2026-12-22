@@ -458,6 +458,26 @@ do {
                                     samples: acc.samples, progress: false)
     print("  fixed \(acc.samples) spp: \(errors(fixedFull.pixels()))")
 
+  case "cancel-cost":
+    // Throughput with and without the cancel check, alternating to cancel out thermal drift
+    let s = scene(opts.positional.first)
+    let w = s.width / 4, h = s.height / 4, spp = opts.int("spp") ?? 32
+    let renderer = try Renderer(surface: surface(s), settings: RenderSettings(scene: s))
+    var times = [false: [Double](), true: [Double]()]
+    for round in 0..<6 {
+      for c in [false, true] {
+        let acc = renderer.makeAccumulator(width: w, height: h)
+        let cb = renderer.makeCommandBuffer()
+        renderer.encode(cb, camera: s.camera, fullWidth: w, fullHeight: h, acc: acc, samples: spp, cancellable: c)
+        cb.commit()
+        cb.waitUntilCompleted()
+        if round > 0 { times[c]!.append(cb.gpuEndTime - cb.gpuStartTime) }
+      }
+    }
+    let a = times[false]!.sorted()[2], b = times[true]!.sorted()[2]
+    print(String(format: "%@: %.1f ms without the check, %.1f ms with (%+.2f%%)", s.name, 1000 * a, 1000 * b,
+                 100 * (b / a - 1)))
+
   case "noise":
     // Compare two renders with independent seeds against each other. If the reference has N times our
     // samples, pure noise predicts a reference comparison error of this self error times sqrt((1 + 1/N) / 2).

@@ -40,6 +40,8 @@ struct Uniforms {
   float2 jitter;      // With flag 4, the first sample's offset from the pixel center, the same for every pixel
   float4 rubySigma;   // Ruby (material 2): xyz absorption per unit of a ball's radius inside, w index of refraction
   float4 sunDisk;     // Ruby scenes: xyz radiance of the sun disk, w cosine of its angular radius
+  uint2 band;         // pathTrace: trace only band x of y (rows, or a slice of the adaptive list)
+  uint epoch;         // pathTrace with flag 32: threads exit unless the cancel buffer still holds this
 };
 
 struct RepInfo {
@@ -600,18 +602,25 @@ kernel void pathTrace(constant Uniforms& U [[buffer(0)]],
                       device const uint* active [[buffer(15)]],
                       device const uint* activeCount [[buffer(16)]],
                       device float4* halfAccum [[buffer(17)]],
+                      device atomic_uint* cancel [[buffer(18)]],
                       uint2 gid [[thread_position_in_grid]]) {
+  // Cancelled (flag 32): the CPU moved the epoch on after this dispatch was encoded
+  if ((U.flags & 32) && atomic_load_explicit(cancel, memory_order_relaxed) != U.epoch) return;
   // Adaptive sampling (flag 8): a 1D grid over the list of pixels still converging
   uint pixelIndex;
   uint2 local;
+  // A band (U.band.x of U.band.y) is a slice of the list or of the rows
   if (U.flags & 8) {
-    if (gid.x >= activeCount[0]) return;
-    pixelIndex = active[gid.x];
+    uint n = activeCount[0];
+    uint start = uint(ulong(n) * U.band.x / U.band.y), end = uint(ulong(n) * (U.band.x + 1) / U.band.y);
+    if (gid.x >= end - start) return;
+    pixelIndex = active[start + gid.x];
     local = uint2(pixelIndex % U.size.x, pixelIndex / U.size.x);
   } else {
-    if (gid.x >= U.size.x || gid.y >= U.size.y) return;
-    local = gid;
-    pixelIndex = gid.y * U.size.x + gid.x;
+    uint start = U.size.y * U.band.x / U.band.y, end = U.size.y * (U.band.x + 1) / U.band.y;
+    local = uint2(gid.x, gid.y + start);
+    if (local.x >= U.size.x || local.y >= end) return;
+    pixelIndex = local.y * U.size.x + local.x;
   }
   uint2 pixel = local + U.offset;
   float4 sum = 0, evenSum = 0;
