@@ -1,15 +1,12 @@
 # path for iPhone. Generate the Xcode project with `xcodegen generate`; build and install with ./install.sh.
-# Signed with your own Apple development team.
+# Signing (team, bundle ID, device) comes from iOS/local.env; see install.sh.
 name: path
-options:
-  bundleIdPrefix: com.example
 packages:
   path:
     path: ..
 settings:
   base:
     CODE_SIGN_STYLE: Automatic
-    DEVELOPMENT_TEAM: TEAMID0000
     SWIFT_VERSION: "6.0"
 targets:
   path:

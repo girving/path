@@ -37,8 +37,8 @@ github.com/girving/poster nearly pixel for pixel. See README.md for usage.
 - `.build/release/fractal selfsim-bench <scene> --configs "flat;sw:K=1,b=parent" --levels 19`: time and check
   the deep-level tracer against flat instancing. `SS_*` environment variables switch experimental variants
   (see `SelfSimilarTracer.swift`).
-- `iOS/install.sh`: build the `path` iPhone app and install it on Geoffrey's phone. It's signed by the
-  your Apple development team.
+- `iOS/install.sh`: build the `path` iPhone app and install it on a phone. The team, bundle ID and device come
+  from `iOS/local.env`, which is not committed.
 
 ## Working notes
 

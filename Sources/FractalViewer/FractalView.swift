@@ -94,8 +94,8 @@ public final class FractalView: MTKView, MTKViewDelegate {
   var pathScale = 1.0
   public var refineFrameTime = 0.025
   // Performance log, once a second while drawing: stdout (devicectl --console) and the unified log
-  // (subsystem com.example.path, category perf)
-  static let perfLogger = Logger(subsystem: "com.example.path", category: "perf")
+  // (subsystem: the app's bundle ID, category perf)
+  static let perfLogger = Logger(subsystem: Bundle.main.bundleIdentifier ?? "path", category: "perf")
   var statFrames = 0
   var statGPU: [Double] = []
   var statStart = Date()

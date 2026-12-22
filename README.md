@@ -36,7 +36,8 @@ swift test
 In the viewer, dragging rotates about the point under the cursor, keeping it under the cursor. The camera is a
 quaternion, so there is no gimbal lock. Scroll or pinch to zoom; `S` saves the current view as EXR and PNG.
 
-To build and install the iPhone app (it needs `xcodegen`):
+To build and install the iPhone app (it needs `xcodegen`; put your signing team, bundle ID and phone in
+`iOS/local.env`, described in `install.sh`):
 
 ```sh
 iOS/install.sh                                   # DEVICE=<udid> to pick another phone
