@@ -483,6 +483,10 @@ public final class SelfSimilarTracer: @unchecked Sendable {
     let options = MTLCompileOptions()
     options.mathMode = .fast
     options.preprocessorMacros = macros
+    if ProcessInfo.processInfo.environment["SS_DUMP_MACROS"] != nil {
+      // For offline compiles (profiling): the macros as metal -D flags
+      log("  macros: " + macros.keys.sorted().map { "-D\($0)=\(macros[$0]!)" }.joined(separator: " "))
+    }
     let library = try device.makeLibrary(source: String(contentsOf: url, encoding: .utf8), options: options)
     pipeline = try device.makeComputePipelineState(function: library.makeFunction(name: persistent ? "pathTracePersistent" : "pathTrace")!)
     log("  pathTrace: max \(pipeline.maxTotalThreadsPerThreadgroup) threads per group, simd width \(pipeline.threadExecutionWidth)")
@@ -700,6 +704,12 @@ public final class SelfSimilarTracer: @unchecked Sendable {
     for i in 0..<248 {
       acc += Double(p[8 + i])
       if acc >= 0.99 * rays { p99 = 4 * i; break }
+    }
+    if ProcessInfo.processInfo.environment["SS_MACROS"]?.contains("SS_LANES") == true {
+      let names = ["step", "leaf query", "child test", "push", "up move", "node entry"]
+      log("  active lanes per execution: " + (0..<6).map { k in
+        String(format: "%@ %.1f", names[k], Double(p[240 + 2 * k]) / max(1, Double(p[241 + 2 * k])))
+      }.joined(separator: ", "))
     }
     let r = (Double(p[1]) / rays, p99, Double(p[2]) / rays, Double(p[3]) / rays, Double(p[4]) / rays,
              Double(p[1]) / max(1, Double(p[5])), Double(p[6]) / max(1, Double(p[7])), rays)

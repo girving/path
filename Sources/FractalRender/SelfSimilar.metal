@@ -379,6 +379,14 @@ struct SSCount { uint nodes, tests, pushes, leaf; };
 #define COUNT(field)
 #endif
 
+// Diagnostic (SS_LANES, with stats): at a code site, add the SIMD group's active lanes to stats[i] and one
+// execution to stats[i + 1], so stats[i] / stats[i + 1] is the mean number of lanes doing useful work there
+#if defined(SS_LANES) && defined(SS_STATS)
+#define LANES(i) { uint n_ = simd_sum(1u); if (simd_is_first()) { atomic_fetch_add_explicit(&G.stats[i], n_, memory_order_relaxed); atomic_fetch_add_explicit(&G.stats[i + 1], 1u, memory_order_relaxed); } }
+#else
+#define LANES(i)
+#endif
+
 inline bool traceGraphImpl(constant Uniforms& U, Graph G, float3 o, float3 d, float tmin, float tmax, bool any,
                            thread SSResult& best, thread SSCount& cnt);
 
@@ -407,10 +415,12 @@ struct SSSmall {
 #ifdef SS_LITE
 // Stackless traversal with a few registers of state. Hardware ray queries slow down several times when the
 // calling thread holds a large private array, so instead of a stack and a frame per level we keep only the ray in
-// the current node's frame and, per level, the child record taken (low 24 bits) and which of that node's children
-// are done (high 8 bits). Going up applies the child's transform forward; going down takes the nearest child not
-// yet done whose box the ray enters before the best hit. Rounding in recomputed frames can only reorder siblings:
-// the done masks guarantee each is visited once. Hit distances are unchanged by similarities, so hits are exact.
+// the current node's frame and, per level, the child record taken (low 24 bits of path), how many of that node's
+// children are still to visit (high 8 bits), and their order (3 bits each in order). On entering a node we slab
+// test its children once and sort the hits by entry distance; going down pops the next one whose box the ray still
+// enters before the best hit, and going up applies the child's transform forward. Each child is tested once per
+// visit to its parent, so all lanes run the same child loop, and recomputed frames cannot revisit a sibling.
+// Hit distances are unchanged by similarities, so hits are exact.
 // The current node's data, carried in registers
 struct SSCur {
   uint childOffset, childCount, ownMesh;
@@ -419,11 +429,13 @@ struct SSCur {
 
 struct SSTrav {
   uint path[SS_FRAMES];
+  uint order[SS_FRAMES]; // children still to visit, nearest first, 3 bits each (count in path's top byte)
   SSCur cur;
   float3 o0, d0, o, d;
   int level;
   int sp;     // 1 while traversing
   bool fresh; // the current node was just entered: test its own mesh
+  bool fresh2; // the current node's children are not yet sorted
   float tmin;
   bool any, found;
   SSResult best;
@@ -473,6 +485,7 @@ inline void travRoot(constant Uniforms& U, Graph G, thread SSTrav& T, uint r) {
     T.path[0] = r;
     T.cur = travNode(U, G, c, U.levels - 1, true);
     T.fresh = true;
+    T.fresh2 = true;
     return;
   }
   T.sp = 0;
@@ -498,6 +511,7 @@ inline void travBegin(constant Uniforms& U, Graph G, thread SSTrav& T, float3 o,
 inline void travStep(constant Uniforms& U, Graph G, thread SSTrav& T, thread SSCount& cnt,
                      thread intersector<triangle_data>& isect) {
   const uint K = U.unroll;
+  LANES(240);
   for (int guard = 0; guard < 64; guard++) {
     int l = T.level;
     uint rem = U.levels - 1 - uint(l) * K;
@@ -507,10 +521,12 @@ inline void travStep(constant Uniforms& U, Graph G, thread SSTrav& T, thread SSC
     if (T.fresh) {
       T.fresh = false;
       COUNT(nodes);
+      LANES(250);
       if (own && T.cur.ownMesh != ~0u && SS_LEAF_OK && slabInv(T.o, inv, T.cur.ownLo, T.cur.ownHi, T.tmin, T.best.t, te)) {
 #ifndef SS_COUNT_UPS
         COUNT(leaf);
 #endif
+        LANES(242);
         isect.accept_any_intersection(T.any);
         auto r = isect.intersect(ray(T.o, T.d, T.tmin, T.best.t), G.leafMesh[T.cur.ownMesh].as);
         if (r.type == intersection_type::triangle) {
@@ -530,26 +546,48 @@ inline void travStep(constant Uniforms& U, Graph G, thread SSTrav& T, thread SSC
         }
       }
     }
-    // Nearest child not yet done
+    // Next child to visit
     bool descend = rem >= K && !(own && rem < U.leafLevels);
     int pick = -1;
-    float pickT = INFINITY;
-    uint done = T.path[l] >> 24;
-    if (descend) {
-      for (uint i = 0; i < T.cur.childCount; i++) {
-        if (done & (1u << i)) continue;
-        COUNT(tests);
-        device const SSChild& ch = G.children[T.cur.childOffset + i];
-        float3 blo = float3(ch.center), bhi = float3(ch.hi);
-        if (slabInv(T.o, inv, blo, bhi, T.tmin, T.best.t, te) && te < pickT) {
-          pick = int(i);
-          pickT = te;
+    // On entry, slab test every child once and sort the hits by entry distance; afterwards pop them in order,
+    // rechecking only the popped child's box against the current best hit.
+    if (T.fresh2) {
+      T.fresh2 = false;
+      uint ord = 0, n = 0;
+      float ts[8];
+      if (descend) {
+        for (uint i = 0; i < T.cur.childCount; i++) {
+          COUNT(tests);
+          LANES(244);
+          device const SSChild& ch = G.children[T.cur.childOffset + i];
+          if (!slabInv(T.o, inv, float3(ch.center), float3(ch.hi), T.tmin, T.best.t, te)) continue;
+          // Insertion sort into (ts, ord)
+          uint j = n++;
+          for (; j > 0 && ts[j - 1] > te; j--) {
+            ts[j] = ts[j - 1];
+            uint shift = 3 * j;
+            ord = (ord & ~(7u << shift)) | (((ord >> (shift - 3)) & 7u) << shift);
+          }
+          ts[j] = te;
+          ord = (ord & ~(7u << (3 * j))) | (i << (3 * j));
         }
+      }
+      T.order[l] = ord;
+      T.path[l] = (T.path[l] & 0xffffffu) | (n << 24);
+    }
+    while (T.path[l] >> 24) {
+      uint i = T.order[l] & 7u;
+      T.order[l] >>= 3;
+      T.path[l] -= 1u << 24;
+      device const SSChild& ch = G.children[T.cur.childOffset + i];
+      if (slabInv(T.o, inv, float3(ch.center), float3(ch.hi), T.tmin, T.best.t, te)) {
+        pick = int(i);
+        break;
       }
     }
     if (pick >= 0) {
       COUNT(pushes);
-      T.path[l] |= 1u << (24 + pick);
+      LANES(246);
       uint ci = T.cur.childOffset + uint(pick);
       device const SSChild& ch = G.children[ci];
       T.o = qinv(ch.q, T.o - float3(ch.t)) / ch.s;
@@ -558,6 +596,7 @@ inline void travStep(constant Uniforms& U, Graph G, thread SSTrav& T, thread SSC
       T.path[l + 1] = ci;
       T.cur = travNode(U, G, ch, rem - K, travExact(U, rem - K));
       T.fresh = true;
+      T.fresh2 = true;
       return;
     }
     // Done here: up to the parent, or on to the next root
@@ -569,6 +608,7 @@ inline void travStep(constant Uniforms& U, Graph G, thread SSTrav& T, thread SSC
 #ifdef SS_COUNT_UPS
     COUNT(leaf);  // Experiment: count up moves in the leaf counter instead
 #endif
+    LANES(248);
     T.o = c.s * qrot(c.q, T.o) + float3(c.t);
     T.d = c.s * qrot(c.q, T.d);
     T.level = l - 1;
