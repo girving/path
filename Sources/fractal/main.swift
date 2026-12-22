@@ -54,7 +54,7 @@ let rendersDir = posterRoot.appendingPathComponent("renders")
 
 func scene(_ name: String?) -> PosterScene {
   guard let name, var s = Posters.named(name) else {
-    print("scenes: " + Posters.all.map(\.name).joined(separator: " "))
+    print("scenes: " + Posters.gallery.map(\.name).joined(separator: " "))
     exit(1)
   }
   // --triangles: standard Loop rules with single triangles as instanced pieces
@@ -349,9 +349,19 @@ do {
     }
 
   case "render":
-    let s = scene(opts.positional.first)
+    var s = scene(opts.positional.first)
     let scale = opts.double("scale") ?? 0.5
     let w = opts.int("width") ?? Int(Double(s.width) * scale), h = opts.int("height") ?? Int(Double(s.height) * scale)
+    // Overrides for framing new scenes: camera --cx --cy --cz, target --tx --ty --tz, --fov, sun --sx --sy --sz,
+    // --rough, --ground
+    let c = s.camera
+    s.camera.origin = SIMD3(opts.double("cx") ?? c.origin.x, opts.double("cy") ?? c.origin.y, opts.double("cz") ?? c.origin.z)
+    s.camera.target = SIMD3(opts.double("tx") ?? c.target.x, opts.double("ty") ?? c.target.y, opts.double("tz") ?? c.target.z)
+    s.camera.fov = opts.double("fov") ?? c.fov
+    let sun = s.sunDirection
+    s.sunDirection = SIMD3(opts.double("sx") ?? sun.x, opts.double("sy") ?? sun.y, opts.double("sz") ?? sun.z)
+    s.roughness = opts.double("rough") ?? s.roughness
+    s.groundDiffuse = opts.double("ground") ?? s.groundDiffuse
     var settings = RenderSettings(scene: s)
     if let d = opts.int("max-depth") { settings.maxDepth = d }
     let image = try render(s, width: w, height: h, spp: opts.int("spp") ?? 256, settings: settings,

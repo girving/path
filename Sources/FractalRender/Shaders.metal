@@ -42,6 +42,8 @@ struct Uniforms {
   float4 sunDisk;     // Ruby scenes: xyz radiance of the sun disk, w cosine of its angular radius
   uint2 band;         // pathTrace: trace only band x of y (rows, or a slice of the adaptive list)
   uint epoch;         // pathTrace with flag 32: threads exit unless the cancel buffer still holds this
+  float roughness;    // Rough gold (material 3): GGX alpha; leaf (material 4): GGX alpha of the waxy coat
+  float coatEta;      // Leaf: index of refraction of the coat
 };
 
 struct RepInfo {
@@ -55,10 +57,11 @@ struct RepInfo {
 // An instance's user ID: its rep (geometry) in the low 16 bits, and in the high 16 bits zero or one plus the
 // rep info entry holding its color (triangle leaves share meshes between patches of different colors)
 inline uint geometryRep(uint u) { return u & 0xffffu; }
-inline float3 instanceColor(device const RepInfo* reps, uint u) {
+inline float4 instanceColor4(device const RepInfo* reps, uint u) {
   uint c = u >> 16;
-  return reps[c ? c - 1 : (u & 0xffffu)].color.xyz;
+  return reps[c ? c - 1 : (u & 0xffffu)].color;
 }
+inline float3 instanceColor(device const RepInfo* reps, uint u) { return instanceColor4(reps, u).xyz; }
 
 // MARK: Analytic Loop patches
 //
@@ -399,6 +402,28 @@ inline float3 fresnelConductor(float cosThetaI, float3 eta, float3 k) {
   return 0.5f * (rp2 + rs2);
 }
 
+// GGX microfacets (Trowbridge-Reitz), in a local frame with the normal along z; a2 is alpha squared
+inline float ggxD(float3 m, float a2) {
+  float t = m.z * m.z * (a2 - 1) + 1;
+  return a2 / (M_PI_F * t * t);
+}
+inline float ggxLambda(float3 w, float a2) {
+  float c2 = max(w.z * w.z, 1e-8f);
+  return 0.5f * (sqrt(1 + a2 * max(0.0f, 1 - c2) / c2) - 1);
+}
+// Microfacet normal sampled from the distribution of normals visible from wi (Heitz 2018)
+inline float3 ggxSampleVisible(float3 wi, float a, float2 u) {
+  float3 v = normalize(float3(a * wi.x, a * wi.y, wi.z));
+  float3 t1 = v.z < 0.9999f ? normalize(cross(float3(0, 0, 1), v)) : float3(1, 0, 0);
+  float3 t2 = cross(v, t1);
+  float r = sqrt(u.x), phi = 2 * M_PI_F * u.y;
+  float p1 = r * cos(phi), p2 = r * sin(phi);
+  float s = 0.5f * (1 + v.z);
+  p2 = (1 - s) * sqrt(max(0.0f, 1 - p1 * p1)) + s * p2;
+  float3 n = p1 * t1 + p2 * t2 + sqrt(max(0.0f, 1 - p1 * p1 - p2 * p2)) * v;
+  return normalize(float3(a * n.x, a * n.y, max(1e-6f, n.z)));
+}
+
 // MARK: Environment map
 
 inline float2 envUV(float3 d) {
@@ -432,6 +457,7 @@ struct Hit {
   float3 ng;     // Geometric normal
   float3 ns;     // Shading normal
   float3 color;
+  float trans;   // Leaf material: fraction of the diffuse albedo transmitted (the color's w)
   float eps;     // Ray offset scale near this point
   float scale;   // Size of what was hit: the radius of an exact sphere, else 1
 };
@@ -478,6 +504,7 @@ inline Hit traceScene(constant Uniforms& U, instance_acceleration_structure acce
     h.p = m[3] + radius * h.ng;
     h.scale = radius;
     h.color = instanceColor(reps, LEAF_USER_ID(result));
+    h.trans = instanceColor4(reps, LEAF_USER_ID(result)).w;
     h.eps = 2e-5f * radius + 4e-6f * max(max(abs(h.p.x), abs(h.p.y)), abs(h.p.z));
   } else if (analytic && result.type == intersection_type::bounding_box) {
     h.hit = true;
@@ -496,6 +523,7 @@ inline Hit traceScene(constant Uniforms& U, instance_acceleration_structure acce
     h.p = L * pObj + m[3];
     h.ng = h.ns = normalize(L * gObj);
     h.color = instanceColor(reps, LEAF_USER_ID(result));
+    h.trans = instanceColor4(reps, LEAF_USER_ID(result)).w;
     float sc = length(m[0]);
     h.eps = 1e-4f * sc + 4e-6f * max(max(abs(h.p.x), abs(h.p.y)), abs(h.p.z));
   } else if (result.type == intersection_type::triangle) {
@@ -516,6 +544,7 @@ inline Hit traceScene(constant Uniforms& U, instance_acceleration_structure acce
     h.ns = normalize(L * nObj);
     h.ng = normalize(L * gObj);
     h.color = instanceColor(reps, LEAF_USER_ID(result));
+    h.trans = instanceColor4(reps, LEAF_USER_ID(result)).w;
     float s = length(m[0]);
     h.eps = 1e-4f * s + 4e-6f * max(max(abs(h.p.x), abs(h.p.y)), abs(h.p.z));
   }
@@ -532,6 +561,7 @@ inline Hit traceScene(constant Uniforms& U, instance_acceleration_structure acce
           h.p = float3(p.x, p.y, 0);
           h.ng = h.ns = float3(0, 0, 1);
           h.color = float3(U.groundDiffuse);
+          h.trans = 0;
           h.eps = 4e-6f * max(max(abs(p.x), abs(p.y)), 1.0f);
         }
       }
@@ -713,6 +743,80 @@ kernel void pathTrace(constant Uniforms& U [[buffer(0)]],
           float ca = abs(c);
           wo = normalize(e * d + (e * ca - sqrt(max(0.0f, 1 - e * e * (1 - ca * ca)))) * nn);
         }
+        if (depth >= 5) {
+          float q = min(max(T.x, max(T.y, T.z)), 0.95f);
+          if (sampler.get1D(bounceSlot(depth, slotRoulette)) >= q) break;
+          T /= q;
+        }
+        o = h.p + h.ng * (dot(h.ng, wo) > 0 ? h.eps : -h.eps);
+        d = wo;
+        tmin = h.eps;
+        continue;
+      }
+
+      if (!h.ground && U.material >= 3) {
+        // Rough gold (3): a GGX conductor. Leaf (4): a thin two sided sheet, diffuse reflection and diffuse
+        // transmission (fraction h.trans of the albedo) under a smooth-ish waxy dielectric coat (GGX).
+        bool leaf = U.material == 4;
+        float3 wi = -d;
+        float3 ng = h.ng, ns = h.ns;
+        if (leaf && dot(ng, wi) < 0) {
+          ng = -ng;
+          ns = -ns;
+        }
+        float3x3 F = frameFromNormal(ns);
+        float3x3 Ft = transpose(F);
+        float3 wiL = Ft * wi;
+        if (wiL.z <= 1e-4f) {
+          if (!leaf) break;
+          wiL.z = 1e-4f;
+          wiL = normalize(wiL);
+        }
+        float a = max(U.roughness, 0.002f), a2 = a * a;
+        float lambdaI = ggxLambda(wiL, a2);
+        float Fi = leaf ? fresnelDielectric(wiL.z, U.coatEta) : 0;
+        float3 albedo = h.color;
+        float tr = leaf ? h.trans : 0;
+
+        // Sun (a directional light)
+        float3 sunL = Ft * U.sunDir.xyz;
+        if (sunL.z > 0 || (leaf && tr > 0 && sunL.z < 0)) {
+          float3 wsun = U.sunDir.xyz;
+          float3 off = ng * (dot(ng, wsun) > 0 ? h.eps : -h.eps);
+          if (!occluded(U, accel, h.p + off, wsun, h.eps, table)) {
+            float3 f = 0;
+            if (sunL.z > 0) {
+              float3 m = normalize(wiL + sunL);
+              float G2 = 1 / (1 + lambdaI + ggxLambda(sunL, a2));
+              float3 Fm = leaf ? float3(fresnelDielectric(dot(wiL, m), U.coatEta))
+                               : fresnelConductor(dot(wiL, m), U.goldEta.xyz, U.goldK.xyz);
+              f += Fm * ggxD(m, a2) * G2 / (4 * wiL.z);
+            }
+            if (leaf) {
+              float Fo = fresnelDielectric(abs(sunL.z), U.coatEta);
+              f += (1 - Fi) * (1 - Fo) * albedo * (sunL.z > 0 ? 1 - tr : tr) * abs(sunL.z) / M_PI_F;
+            }
+            L += T * f * U.sunIrradiance.xyz;
+          }
+        }
+
+        // Sample the BSDF: the coat's specular lobe with its Fresnel probability, else diffuse
+        float3 woL;
+        float uLobe = sampler.get1D(bounceSlot(depth, slotLobe));
+        if (!leaf || uLobe < Fi) {
+          float3 m = ggxSampleVisible(wiL, a, sampler.get2D(bounceSlot(depth, slotBsdf)));
+          woL = 2 * dot(wiL, m) * m - wiL;
+          if (woL.z <= 0) break;
+          float weight = (1 + lambdaI) / (1 + lambdaI + ggxLambda(woL, a2));  // G2 / G1
+          if (leaf) T *= weight;  // Fresnel over the probability of choosing this lobe (Fi): about 1
+          else T *= fresnelConductor(dot(wiL, m), U.goldEta.xyz, U.goldK.xyz) * weight;
+        } else {
+          woL = cosineHemisphere(sampler.get2D(bounceSlot(depth, slotBsdf)));
+          if ((uLobe - Fi) / (1 - Fi) < tr) woL.z = -woL.z;  // Transmit (reusing the lobe choice's sample)
+          T *= albedo * (1 - fresnelDielectric(abs(woL.z), U.coatEta));
+          mirror = false;
+        }
+        float3 wo = F * woL;
         if (depth >= 5) {
           float q = min(max(T.x, max(T.y, T.z)), 0.95f);
           if (sampler.get1D(bounceSlot(depth, slotRoulette)) >= q) break;

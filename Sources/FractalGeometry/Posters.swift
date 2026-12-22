@@ -7,6 +7,15 @@ public enum Material: String, Sendable {
   case colors  // Diffuse, one random wheel color per representative
   case gold  // Smooth gold conductor
   case ruby  // Smooth dielectric with red absorption inside
+  case roughGold  // Gold conductor with GGX microfacets (roughness)
+  case leaf  // Thin two sided leaf: diffuse reflection and transmission under a glossy coat (roughness)
+}
+
+/// Geometry other than a developed fractal surface
+public enum Shape: Sendable, Equatable {
+  case sphereFlake(levels: Int)
+  case sierpinski(levels: Int)
+  case fern
 }
 
 public struct Camera: Sendable {
@@ -33,18 +42,29 @@ public struct PosterScene: Sendable {
   public var maxDepth = 10
   /// Reference render in ../renders, at its own resolution
   public var reference: String
-  /// A sphere flake of this many levels instead of the fractal surface (which is then unused)
-  public var sphereFlakeLevels: Int? = nil
+  /// Other geometry instead of the fractal surface (which is then unused)
+  public var shape: Shape? = nil
   public var groundDiffuse = 0.1
+  /// GGX roughness for the rough gold and leaf materials
+  public var roughness = 0.1
+
+  public var sphereFlakeLevels: Int? {
+    if case .sphereFlake(let levels) = shape { return levels }
+    return nil
+  }
 
   /// Identifies the geometry, for sharing it between scenes
-  public var geometryKey: String { sphereFlakeLevels.map { "sphereflake-\($0)" } ?? surface.key }
+  public var geometryKey: String { shape.map { "\($0)" } ?? surface.key }
 }
 
-/// The scene's geometry: its fractal surface, or its sphere flake
+/// The scene's geometry: its fractal surface, or its shape
 public func buildSceneSurface(_ s: PosterScene, leaves: LeafEvaluator? = nil) -> Surface {
-  if let levels = s.sphereFlakeLevels { return sphereFlakeSurface(levels: levels, radius: 1) }
-  return buildSurface(s.surface, leaves: leaves)
+  switch s.shape {
+  case .sphereFlake(let levels): return sphereFlakeSurface(levels: levels, radius: 1)
+  case .sierpinski(let levels): return sierpinskiSurface(levels: levels)
+  case .fern: return fernSurface()
+  case nil: return buildSurface(s.surface, leaves: leaves)
+  }
 }
 
 /// render-dragon's camera pullback: move the origin away from the target by a fraction of their distance
@@ -149,13 +169,39 @@ public enum Posters {
     var s = PosterScene(name: "sphere-flake", surface: SurfaceParams(type: .koch, level: 0), camera: camera,
                         sunDirection: SIMD3(-0.55, 0.75, 0.42), material: .ruby, width: 6000, height: 4500,
                         maxDepth: 48, reference: "")
-    s.sphereFlakeLevels = 6
+    s.shape = .sphereFlake(levels: 6)
     s.groundDiffuse = 0.3
     return s
   }()
 
+  /// The Sierpinski tetrahedron in slightly rough gold
+  public static let sierpinski: PosterScene = {
+    var camera = Camera(origin: SIMD3(4.6, -2.6, 1.5), target: SIMD3(0, 0, 0.7))
+    camera.fov = 40
+    var s = PosterScene(name: "sierpinski", surface: SurfaceParams(type: .koch, level: 0), camera: camera,
+                        sunDirection: SIMD3(0.3, -0.6, 0.75), material: .roughGold, width: 4000, height: 3000,
+                        reference: "")
+    s.shape = .sierpinski(levels: 8)
+    s.groundDiffuse = 0.3
+    s.roughness = 0.25
+    return s
+  }()
+
+  /// A clump of tripinnate fern fronds, lit from behind so the leaves glow
+  public static let fern: PosterScene = {
+    var camera = Camera(origin: SIMD3(5.0, -4.6, 4.2), target: SIMD3(0, 0, 0.6))
+    camera.fov = 45
+    var s = PosterScene(name: "fern", surface: SurfaceParams(type: .koch, level: 0), camera: camera,
+                        sunDirection: SIMD3(-0.5, 0.6, 0.5), material: .leaf, width: 4000, height: 3000,
+                        maxDepth: 16, reference: "")
+    s.shape = .fern
+    s.groundDiffuse = 0.3
+    s.roughness = 0.3
+    return s
+  }()
+
   /// Everything the viewers show: the posters, then scenes without a Mitsuba reference
-  public static let gallery: [PosterScene] = all + [sphereFlake]
+  public static let gallery: [PosterScene] = all + [sphereFlake, sierpinski, fern]
 
   public static func named(_ name: String) -> PosterScene? { gallery.first { $0.name == name } }
 }

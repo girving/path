@@ -35,7 +35,10 @@ public struct RenderSettings: Sendable {
     colorSeed = scene.colorSeed
     maxDepth = scene.maxDepth
     groundDiffuse = scene.groundDiffuse
+    roughness = scene.roughness
   }
+  /// GGX roughness of the rough gold and leaf materials
+  public var roughness = 0.1
 }
 
 struct Uniforms {
@@ -67,6 +70,8 @@ struct Uniforms {
   var sunDisk = SIMD4<Float>.zero  // xyz radiance of the sun disk, w cosine of its angular radius
   var band = SIMD2<UInt32>(0, 1)  // pathTrace: trace only band x of y (rows, or a slice of the adaptive list)
   var epoch: UInt32 = 0  // pathTrace with flag 32: threads exit unless the cancel buffer still holds this
+  var roughness: Float = 0.1  // Rough gold: GGX alpha; leaf: the coat's GGX alpha
+  var coatEta: Float = 1.45  // Leaf: the coat's index of refraction
 }
 
 struct RepInfo {
@@ -242,7 +247,8 @@ public final class Renderer: @unchecked Sendable {
     // Geometry buffers
     var P: [Float] = [], N: [Float] = [], I: [UInt32] = []
     var infos: [RepInfo] = []
-    let colors = patchColors(count: surface.reps.count, seed: settings.colorSeed)
+    let colors = surface.palette.map { p in surface.reps.indices.map { SIMD3(p[$0 % p.count].x, p[$0 % p.count].y, p[$0 % p.count].z) } }
+      ?? patchColors(count: surface.reps.count, seed: settings.colorSeed)
     var offsets: [(Int, Int, Int)] = []  // vertex offset, index offset, triangle count
     var patchData: [Float] = [], boxes: [Float] = []
     for (r, rep) in surface.reps.enumerated() {
@@ -297,7 +303,9 @@ public final class Renderer: @unchecked Sendable {
     indices = device.makeBuffer(bytes: I, length: I.count * 4, options: .storageModeShared)!
     // Triangle leaves: patch colors as extra entries, which instances name in the high bits of their user IDs
     colorBase = infos.count
-    if let n = surface.colorCount {
+    if let palette = surface.palette {
+      for c in palette { infos.append(RepInfo(vertexOffset: 0, indexOffset: 0, color: SIMD4<Float>(c))) }
+    } else if let n = surface.colorCount {
       for c in patchColors(count: n, seed: settings.colorSeed) {
         infos.append(RepInfo(vertexOffset: 0, indexOffset: 0, color: SIMD4(Float(c.x), Float(c.y), Float(c.z), 1)))
       }
@@ -540,7 +548,14 @@ public final class Renderer: @unchecked Sendable {
     u.envWidth = UInt32(w)
     u.envHeight = UInt32(h)
     u.maxDepth = UInt32(settings.maxDepth)
-    u.material = settings.material == .gold ? 1 : settings.material == .ruby ? 2 : 0
+    switch settings.material {
+    case .colors: u.material = 0
+    case .gold: u.material = 1
+    case .ruby: u.material = 2
+    case .roughGold: u.material = 3
+    case .leaf: u.material = 4
+    }
+    u.roughness = Float(settings.roughness)
     u.rubySigma = SIMD4(SIMD3<Float>(settings.rubySigma), Float(settings.rubyIOR))
     let cosSun = cos(settings.sunRadius * .pi / 180)
     let sunL = irr / (2 * .pi * (1 - cosSun))

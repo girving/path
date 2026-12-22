@@ -52,6 +52,8 @@ public struct Surface: Sendable {
   public var nested: NestedRules? = nil
   /// Number of patch colors, when reps carry per-instance color indices (triangle leaves)
   public var colorCount: Int? = nil
+  /// Colors for those indices (rgb, and w for materials that use it), instead of random wheel colors
+  public var palette: [SIMD4<Double>]? = nil
 
   public var instanceCount: Int { nested != nil ? patchCount : reps.reduce(0) { $0 + $1.transforms.count } }
 }
@@ -117,6 +119,8 @@ public struct Representatives {
   public var branching = 0, base = 0, closed = false
   /// Number of patch colors, when reps carry per-instance color indices (triangle leaves)
   public var colorCount: Int? = nil
+  /// Colors for those indices (rgb, and w for materials that use it), instead of random wheel colors
+  public var palette: [SIMD4<Double>]? = nil
   /// The branching mesh this came from, with positions and thicknesses
   public var mesh: TriangleSoup? = nil
   public var X: [SIMD3<Double>] = [], thick: [Double] = []
