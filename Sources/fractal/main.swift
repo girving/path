@@ -139,7 +139,10 @@ let opts = Options(args.dropFirst(2))
 do {
   switch command {
   case "list":
-    for s in Posters.all { print("\(s.name): \(s.surface.type.rawValue) level \(s.surface.level), \(s.width)x\(s.height)") }
+    for s in Posters.gallery {
+      let what = s.shape.map { "\($0)" } ?? "\(s.surface.type.rawValue) level \(s.surface.level)"
+      print("\(s.name): \(what), \(s.width)x\(s.height)")
+    }
 
   case "geometry":
     var p = scene(opts.positional.first).surface

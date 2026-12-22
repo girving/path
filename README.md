@@ -12,12 +12,15 @@ Mitsuba 0.4 from geometry built by [otherlab/fractal](https://github.com/otherla
 and in seconds per image. It also has an interactive viewer for the Mac and an iPhone app (`path`). Each refines
 progressively when the camera stops moving, with an edge-aware temporal denoiser for the preview while it moves.
 
-| | |
-|:-:|:-:|
-| <img src="https://raw.githubusercontent.com/girving/poster/master/images/dragon-front.png" width="400"><br>Dragon curve | <img src="https://raw.githubusercontent.com/girving/poster/master/images/shiny.png" width="400"><br>Gold dragon curve |
-| <img src="https://raw.githubusercontent.com/girving/poster/master/images/koch-side.png" width="400"><br>Koch snowflake | <img src="https://raw.githubusercontent.com/girving/poster/master/images/gosper-front.png" width="400"><br>Gosper curve |
+| | | |
+|:-:|:-:|:-:|
+| <img src="images/dragon-front.jpg" width="280"><br>Dragon curve | <img src="images/dragon-gold.jpg" width="280"><br>Gold dragon curve | <img src="images/koch-side.jpg" width="280"><br>Koch snowflake |
+| <img src="images/gosper-front.jpg" width="280"><br>Gosper curve, front | <img src="images/gosper-back.jpg" width="280"><br>Gosper curve, back | <img src="images/gosper-other.jpg" width="280"><br>Gosper curve, another view |
+| <img src="images/gosper-side.jpg" width="280"><br>Gosper curve, side | <img src="images/sphere-flake.jpg" width="280"><br>Sphere flake in ruby | <img src="images/coral.jpg" width="280"><br>Coral (pentadendrite) |
 
-(These are the original Mitsuba renders from the poster repository.)
+Every scene in the app's menu, rendered by this path tracer (1200×900, 512 samples per pixel, 2 to 10 s each).
+The first seven are the posters; the original Mitsuba renders are in [girving/poster](https://github.com/girving/poster).
+Regenerate them with `.build/release/fractal render <scene> --width 1200 --height 900 --spp 512`.
 
 Usage
 -----
@@ -27,7 +30,7 @@ You need macOS 27 and Xcode with Swift 6.2. Comparisons read the Mitsuba renders
 
 ```sh
 swift build -c release
-.build/release/fractal list                      # scenes: dragon-front dragon-gold koch-side gosper-*
+.build/release/fractal list                      # scenes: the posters, sphere-flake, coral
 .build/release/fractal render koch-side --spp 256 -o koch.exr --png koch.png
 .build/release/fractal compare koch-side         # render at the poster resolution, compare with Mitsuba
 .build/release/fractal view                      # interactive viewer, one tab per scene
