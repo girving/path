@@ -47,6 +47,9 @@ public struct PosterScene: Sendable {
   public var groundDiffuse = 0.1
   /// GGX roughness for the rough gold and leaf materials
   public var roughness = 0.1
+  /// Colors by level, from the base curve to the rim, interpolated over the surface's levels, instead of one
+  /// color per representative: rgb is linear albedo, w the fraction of it transmitted (the leaf material)
+  public var gradient: [SIMD4<Double>]? = nil
 
   public var sphereFlakeLevels: Int? {
     if case .sphereFlake(let levels) = shape { return levels }
@@ -54,7 +57,25 @@ public struct PosterScene: Sendable {
   }
 
   /// Identifies the geometry, for sharing it between scenes
-  public var geometryKey: String { shape.map { "\($0)" } ?? surface.key }
+  public var geometryKey: String { shape.map { "\($0)" } ?? sceneSurface.key }
+
+  /// The surface parameters, colored by level when there is a gradient
+  var sceneSurface: SurfaceParams {
+    var p = surface
+    p.colorByLevel = gradient != nil
+    return p
+  }
+
+  /// The gradient sampled at each level
+  func levelPalette() -> [SIMD4<Double>]? {
+    guard let g = gradient else { return nil }
+    let n = surface.level
+    return (0..<n).map { level in
+      let u = Double(level) / Double(max(1, n - 1)) * Double(g.count - 1)
+      let i = min(Int(u), g.count - 2)
+      return g[i] + (u - Double(i)) * (g[i + 1] - g[i])
+    }
+  }
 }
 
 /// The scene's geometry: its fractal surface, or its shape
@@ -63,7 +84,10 @@ public func buildSceneSurface(_ s: PosterScene, leaves: LeafEvaluator? = nil) ->
   case .sphereFlake(let levels): return sphereFlakeSurface(levels: levels, radius: 1)
   case .sierpinski(let levels): return sierpinskiSurface(levels: levels)
   case .fern: return fernSurface()
-  case nil: return buildSurface(s.surface, leaves: leaves)
+  case nil:
+    var surface = buildSurface(s.sceneSurface, leaves: leaves)
+    surface.palette = s.levelPalette()
+    return surface
   }
 }
 
@@ -202,8 +226,32 @@ public enum Posters {
     return s
   }()
 
+  /// A coral: the pentadendrite developed from a pentagon into one thin, smooth sheet, translucent and lit from
+  /// behind so that it glows, colored by level from the deep base to the pale rim
+  public static let coral: PosterScene = {
+    var p = SurfaceParams(type: .pentadendrite, level: 7)
+    p.scaleLevel = 5
+    p.smooth = 5
+    p.cornerShift = 0.05
+    p.zScale = 0.9
+    p.borderLayers = 8
+    p.twoRing = true
+    // Aim at the middle of the axis of symmetry, so orbiting turns the coral about itself
+    let center = developedCenter(p)
+    var camera = Camera(origin: center + SIMD3(74, -240, 328), target: center)
+    camera.fov = 40
+    var s = PosterScene(name: "coral", surface: p, camera: camera, sunDirection: SIMD3(-0.3, 0.8, 0.35),
+                        material: .leaf, width: 4000, height: 3000, maxDepth: 16, reference: "")
+    s.groundDiffuse = 0.02  // Dark and glossy, so the coral's reflection shows
+    s.roughness = 0.3
+    // Indigo, violet, pink, orange, cream; 0.6 of each transmitted
+    s.gradient = [SIMD3(0.02, 0.02, 0.15), SIMD3(0.35, 0.03, 0.45), SIMD3(1, 0.12, 0.3), SIMD3(1, 0.55, 0.15),
+                  SIMD3(1, 0.95, 0.75)].map { SIMD4($0, 0.6) }
+    return s
+  }()
+
   /// Everything the viewers show: the posters, then scenes without a Mitsuba reference
-  public static let gallery: [PosterScene] = all + [sphereFlake]
+  public static let gallery: [PosterScene] = all + [sphereFlake, coral]
   /// Scenes kept out of the app menu but still renderable by name
   public static let hidden: [PosterScene] = [sierpinski, fern]
 

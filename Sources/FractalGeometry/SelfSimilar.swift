@@ -93,18 +93,22 @@ extension SelfSimilarRules {
   }
 
   /// Representatives with their instance transforms for a surface of `levels` levels
-  public func expand(levels: Int) -> Representatives {
+  public func expand(levels: Int, colorByLevel: Bool = false) -> Representatives {
     var reps = self.reps
+    if colorByLevel { for i in reps.indices { reps[i].colors = [] } }
     func visit(_ rep: Int32, _ T: Mat4, _ remaining: Int) {
       reps[Int(rep)].transforms.append(T)
+      if colorByLevel { reps[Int(rep)].colors!.append(Int32(levels - 1 - remaining)) }
       if remaining == 0 { return }
       let key = Key(rep: rep, stage: Int32(min(remaining, stages)))
       for ch in rules[key]! { visit(ch.rep, T * ch.transform, remaining - 1) }
     }
     for root in roots { visit(root.rep, root.transform, levels - 1) }
     let patches = reps.reduce(0) { $0 + $1.transforms.count }
-    return Representatives(reps: reps, count: count, interiorCount: interiorCount, boundaryCount: boundaryCount,
-                           patchCount: patches)
+    var r = Representatives(reps: reps, count: count, interiorCount: interiorCount, boundaryCount: boundaryCount,
+                            patchCount: patches)
+    if colorByLevel { r.colorCount = levels }
+    return r
   }
 }
 
@@ -129,7 +133,7 @@ public func selfSimilarRules(_ p: SurfaceParams, stages: Int = 3) -> SelfSimilar
 public func buildRepresentativesSelfSimilar(_ p: SurfaceParams, flatLevels: Int? = nil) -> (Representatives, NestedRules) {
   let rules = timed("learn rules") { selfSimilarRules(p) }
   log("  rules learned at level \(rules.learnedLevel): \(rules.rules.count) rules")
-  let r = timed("expand") { rules.expand(levels: min(p.level, flatLevels ?? p.level)) }
+  let r = timed("expand") { rules.expand(levels: min(p.level, flatLevels ?? p.level), colorByLevel: p.colorByLevel) }
   return (r, NestedRules(roots: rules.roots, rules: rules.rules, stages: rules.stages, branching: rules.branching,
                          levels: p.level))
 }

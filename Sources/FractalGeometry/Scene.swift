@@ -26,6 +26,9 @@ public struct SurfaceParams: Sendable, Hashable {
   /// then depends only on the vertices adjacent to its corners, so far fewer distinct pieces need meshes
   /// (Gosper: 1116 at any depth, against 1338 patches of 8 triangles). Colors stay per patch representative.
   public var triangleLeaves = false
+  /// Patches carry their level as a color index (for a palette that runs from the base curve to the rim),
+  /// instead of one color per representative
+  public var colorByLevel = false
 
   public init(type: FractalType, level: Int) {
     self.type = type
@@ -37,7 +40,7 @@ public struct SurfaceParams: Sendable, Hashable {
   public var key: String {
     "\(type.rawValue)-l\(level)-s\(scaleLevel)-sm\(smooth)-cs\(cornerShift)-sz\(size)-t\(thickness)-ta\(thicknessAlpha)"
       + "-z\(zScale)-b\(borderLayers)-r\(twoRing)-ra\(rearrange.map { "\($0.0),\($0.1)" } ?? "")-q\(rotation)" + (analytic ? "-analytic" : "") + (nested ? "-nested" : "")
-      + (triangleLeaves ? "-tri" : "")
+      + (triangleLeaves ? "-tri" : "") + (colorByLevel ? "-lc" : "")
   }
 }
 
@@ -220,15 +223,24 @@ func buildTriangleRepresentatives(_ p: SurfaceParams) -> Representatives {
     reps[i].transforms = []
     reps[i].colors = []
   }
+  // Patches come level by level, each level `branching` times the size of the one before
+  var patchLevel: [Int32] = []
+  if p.colorByLevel {
+    var n = patches.base - (patches.closed ? 0 : 1)
+    for level in 0..<p.level {
+      patchLevel += repeatElement(Int32(level), count: n)
+      n *= patches.branching
+    }
+  }
   for t in 0..<mesh.tris.count {
     let r = Int(triRep[t])
     reps[r].transforms.append(triTransform[t])
-    reps[r].colors!.append(patches.patchRep[t / patches.count])
+    reps[r].colors!.append(p.colorByLevel ? patchLevel[t / patches.count] : patches.patchRep[t / patches.count])
   }
   log("  triangle representatives = \(interior.count) interior + \(boundary.count) boundary")
   var r = Representatives(reps: reps, count: 1, interiorCount: interior.count, boundaryCount: boundary.count,
                           patchCount: mesh.tris.count)
-  r.colorCount = patches.reps.count
+  r.colorCount = p.colorByLevel ? p.level : patches.reps.count
   return r
 }
 
@@ -302,4 +314,25 @@ func minInstanceDot(_ reps: [RepGeometry], up: SIMD3<Double>) -> Double {
     results[j] = best
   }
   return results.min() ?? 0
+}
+
+/// The middle of the developed surface of a closed curve standing upright (no rotation): halfway up the axis
+/// through the centroid of its base polygon. Cameras aim here, so that orbiting turns the surface about its axis.
+public func developedCenter(_ p: SurfaceParams) -> SIMD3<Double> {
+  let system = LSystem(p.type)
+  let levels = max(p.level, p.scaleLevel)
+  var curves = system.iterate(levels: levels)
+  shiftCorners(&curves, shift: p.cornerShift, closed: system.closed)
+  let scaleLevels = p.scaleLevel >= 0 ? p.scaleLevel : p.level
+  var lo = SIMD2<Double>(repeating: .infinity), hi = SIMD2<Double>(repeating: -.infinity)
+  for curve in curves[0...scaleLevels] {
+    for c in curve {
+      lo = simd_min(lo, c)
+      hi = simd_max(hi, c)
+    }
+  }
+  let h = heights(levels, shrink: system.shrink, zScale: p.zScale)
+  let scale = p.size / max(hi.x - lo.x, hi.y - lo.y, h[scaleLevels])
+  let centroid = curves[0].reduce(SIMD2<Double>(0, 0), +) / Double(curves[0].count)
+  return SIMD3(scale * (centroid - 0.5 * (lo + hi)), 0.5 * scale * h[p.level])
 }

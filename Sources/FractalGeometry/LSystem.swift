@@ -1,9 +1,10 @@
 // L-system fractal curves, as in otherlab/fractal's dragon.py and fractal_helper's iterate_L_system
 
 import Foundation
+import simd
 
 public enum FractalType: String, Sendable, CaseIterable {
-  case dragon, terdragon, koch, gosper, sierpinski
+  case dragon, terdragon, koch, gosper, sierpinski, pentadendrite
 }
 
 public struct LSystem: Sendable {
@@ -29,6 +30,10 @@ public struct LSystem: Sendable {
       self.init(startAngles: [-a], shrink: (1.0 / 7).squareRoot(), axiom: "fx",
                 rules: ["x": "x+yf++yf-fx--fxfx-yf+", "y": "-fx+yfyf++yf+fx--fx-y"],
                 turns: ["+": .pi / 3, "-": -.pi / 3])
+    case .pentadendrite:
+      // McWorter's pentadendrite on the sides of a pentagon: a closed curve with fivefold symmetry that never
+      // touches itself, of dimension log 6 / log 2.87 = 1.70
+      self.init(polygon: 5, rule: "f+f-f--f+f+f", turn: 2 * .pi / 5)
     case .sierpinski:
       self.init(startAngles: [.pi / 3, -.pi / 3], shrink: 0.5, axiom: "xf",
                 rules: ["x": "yf-xf-y", "y": "xf+yf+x"], turns: ["+": .pi / 3, "-": -.pi / 3])
@@ -42,6 +47,19 @@ public struct LSystem: Sendable {
     self.axiom = axiom
     self.rules = rules
     self.turns = turns
+  }
+
+  /// A regular polygon whose sides are replaced by `rule` over and over, turning by ±turn at + and -. The shrink
+  /// and the start angle per level follow from the rule's net displacement.
+  public init(polygon sides: Int, rule: String, turn: Double) {
+    var x = SIMD2<Double>(0, 0), angle = 0.0
+    for c in rule {
+      if c == "f" { x += SIMD2(cos(angle), sin(angle)) } else if c == "+" { angle += turn } else if c == "-" { angle -= turn }
+    }
+    precondition(abs(angle) < 1e-9, "the rule must end heading the way it started")
+    self.init(startAngles: [-atan2(x.y, x.x)], shrink: 1 / simd_length(x),
+              axiom: String(repeating: "f>", count: sides) + "c", rules: ["f": rule],
+              turns: ["+": turn, "-": -turn, ">": 2 * .pi / Double(sides)])
   }
 
   public var closed: Bool { axiom.last == "c" }
@@ -82,8 +100,6 @@ public struct LSystem: Sendable {
     return curves
   }
 }
-
-import simd
 
 /// Shift corners inwards by corner_shift times the discrete Laplacian, as in dragon.py
 func shiftCorners(_ curves: inout [[SIMD2<Double>]], shift: Double, closed: Bool) {
