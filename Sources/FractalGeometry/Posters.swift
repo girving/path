@@ -203,7 +203,9 @@ public enum Posters {
   }()
 
   /// Everything the viewers show: the posters, then scenes without a Mitsuba reference
-  public static let gallery: [PosterScene] = all + [sphereFlake, sierpinski, fern]
+  public static let gallery: [PosterScene] = all + [sphereFlake]
+  /// Scenes kept out of the app menu but still renderable by name
+  public static let hidden: [PosterScene] = [sierpinski, fern]
 
-  public static func named(_ name: String) -> PosterScene? { gallery.first { $0.name == name } }
+  public static func named(_ name: String) -> PosterScene? { (gallery + hidden).first { $0.name == name } }
 }
