@@ -34,6 +34,12 @@ public struct RepGeometry: Sendable {
   public var thick = false
   /// The unit sphere, intersected exactly (positions, normals and tris then only describe it for previews)
   public var sphere = false
+
+  public init(positions: [SIMD3<Double>], normals: [SIMD3<Double>], tris: [Tri], transforms: [Mat4], boundary: Bool,
+              colors: [Int32]? = nil) {
+    self.positions = positions; self.normals = normals; self.tris = tris; self.transforms = transforms
+    self.boundary = boundary; self.colors = colors
+  }
 }
 
 /// Add the neighbors of a vertex not yet seen, starting from the earliest seen neighbor
@@ -131,10 +137,18 @@ public func classifyLoopPatches(_ mesh: TriangleSoup, _ X: [SIMD3<Double>], _ th
   var patchRep = [Int32](repeating: -1, count: patches)
   var patchTransform = [Mat4](repeating: Mat4(diagonal: SIMD4(repeating: 1)), count: patches)
 
-  for p in 0..<patches {
+  // Each patch's neighborhood in its own frame, computed in parallel blocks, then matched in order
+  struct Local {
     var boundary = false
+    var transform = Mat4(diagonal: SIMD4(repeating: 1))
+    var verts: [Int32] = []
+    var sig: [SIMD3<Double>] = []
+    var sigThick: [Double] = []
+  }
+  func local(_ p: Int) -> Local {
+    var L = Local()
     for i in 0..<count where adjacent[count * p + i].min() < 0 {
-      boundary = true
+      L.boundary = true
       break
     }
     let tri = mesh.tris[count * p]
@@ -147,7 +161,7 @@ public func classifyLoopPatches(_ mesh: TriangleSoup, _ X: [SIMD3<Double>], _ th
     dy -= simd_dot(dy, dx) * dx
     dy = simd_normalize(dy)
     let dz = simd_cross(dx, dy)
-    let transform = Mat4(columns: (SIMD4(scale * dx, 0), SIMD4(scale * dy, 0), SIMD4(scale * dz, 0), SIMD4(x0, 1)))
+    L.transform = Mat4(columns: (SIMD4(scale * dx, 0), SIMD4(scale * dy, 0), SIMD4(scale * dz, 0), SIMD4(x0, 1)))
     // Collect our vertices
     var map = [Int32: Int32]()
     var verts: [Int32] = []
@@ -166,54 +180,73 @@ public func classifyLoopPatches(_ mesh: TriangleSoup, _ X: [SIMD3<Double>], _ th
       addRotatedNeighbors(neighbors[Int(verts[i])], &map, &verts)
     }
     // Signature
-    var sig = [SIMD3<Double>]()
-    sig.reserveCapacity(verts.count)
-    var sigThick = [Double]()
-    sigThick.reserveCapacity(verts.count)
+    L.sig.reserveCapacity(verts.count)
+    L.sigThick.reserveCapacity(verts.count)
     for v in verts {
       let d = X[Int(v)] - x0
-      sig.append(inv * SIMD3(simd_dot(d, dx), simd_dot(d, dy), simd_dot(d, dz)))
-      sigThick.append(inv * thickness[Int(v)])
+      L.sig.append(inv * SIMD3(simd_dot(d, dx), simd_dot(d, dy), simd_dot(d, dz)))
+      L.sigThick.append(inv * thickness[Int(v)])
     }
-    // Match against existing reps in creation order (only same-length signatures can match)
-    var found = -1
-    for r in buckets[sig.count, default: []] {
-      let rx = reps[r].X
-      var ok = true
-      for i in 0..<sig.count where simd_length_squared(rx[i] - sig[i]) > tolerance * tolerance {
-        ok = false
-        break
+    L.verts = verts
+    return L
+  }
+
+  let block = 1 << 16
+  let locals = UnsafeMutableBufferPointer<Local>.allocate(capacity: min(block, max(patches, 1)))
+  locals.initialize(repeating: Local())
+  defer { locals.deallocate() }
+  for start in stride(from: 0, to: patches, by: block) {
+    let n = min(block, patches - start)
+    let chunk = 1024
+    DispatchQueue.concurrentPerform(iterations: (n + chunk - 1) / chunk) { c in
+      for i in (c * chunk)..<min(n, (c + 1) * chunk) { locals[i] = local(start + i) }
+    }
+    for i in 0..<n {
+      let p = start + i
+      let L = locals[i]
+      let sig = L.sig
+      // Match against existing reps in creation order (only same-length signatures can match)
+      var found = -1
+      for r in buckets[sig.count, default: []] {
+        let rx = reps[r].X
+        var ok = true
+        for i in 0..<sig.count where simd_length_squared(rx[i] - sig[i]) > tolerance * tolerance {
+          ok = false
+          break
+        }
+        if ok {
+          found = r
+          break
+        }
       }
-      if ok {
-        found = r
-        break
+      patchTransform[p] = L.transform
+      if found >= 0 {
+        reps[found].transforms.append(L.transform)
+        patchRep[p] = Int32(found)
+        continue
       }
+      patchRep[p] = Int32(reps.count)
+      // New representative: own triangles first, then triangles incident to collected vertices
+      var map = [Int32: Int32]()
+      for (k, v) in L.verts.enumerated() { map[v] = Int32(k) }
+      var tris: [Int32] = []
+      var triSet = Set<Int32>()
+      for i in 0..<count {
+        let t = Int32(count * p + i)
+        tris.append(t)
+        triSet.insert(t)
+      }
+      for v in L.verts {
+        for t in incident[Int(v)] where triSet.insert(t).inserted { tris.append(t) }
+      }
+      var localTris: [Tri] = []
+      for t in tris {
+        let m = mesh.tris[Int(t)]
+        if let a = map[m.x], let b = map[m.y], let c = map[m.z] { localTris.append(Tri(a, b, c)) }
+      }
+      buckets[sig.count, default: []].append(reps.count)
+      reps.append(Rep(boundary: L.boundary, X: sig, thick: L.sigThick, tris: localTris, transforms: [L.transform]))
     }
-    patchTransform[p] = transform
-    if found >= 0 {
-      reps[found].transforms.append(transform)
-      patchRep[p] = Int32(found)
-      continue
-    }
-    patchRep[p] = Int32(reps.count)
-    // New representative: own triangles first, then triangles incident to collected vertices
-    var tris: [Int32] = []
-    var triSet = Set<Int32>()
-    for i in 0..<count {
-      let t = Int32(count * p + i)
-      tris.append(t)
-      triSet.insert(t)
-    }
-    for v in verts {
-      for t in incident[Int(v)] where triSet.insert(t).inserted { tris.append(t) }
-    }
-    var local: [Tri] = []
-    for t in tris {
-      let m = mesh.tris[Int(t)]
-      if let a = map[m.x], let b = map[m.y], let c = map[m.z] { local.append(Tri(a, b, c)) }
-    }
-    buckets[sig.count, default: []].append(reps.count)
-    reps.append(Rep(boundary: boundary, X: sig, thick: sigThick, tris: local, transforms: [transform]))
   }
 
   var interior: [Representative] = [], boundary: [Representative] = []

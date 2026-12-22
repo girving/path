@@ -42,9 +42,9 @@ public struct PosterScene: Sendable {
 }
 
 /// The scene's geometry: its fractal surface, or its sphere flake
-public func buildSceneSurface(_ s: PosterScene) -> Surface {
+public func buildSceneSurface(_ s: PosterScene, leaves: LeafEvaluator? = nil) -> Surface {
   if let levels = s.sphereFlakeLevels { return sphereFlakeSurface(levels: levels, radius: 1) }
-  return buildSurface(s.surface)
+  return buildSurface(s.surface, leaves: leaves)
 }
 
 /// render-dragon's camera pullback: move the origin away from the target by a fraction of their distance

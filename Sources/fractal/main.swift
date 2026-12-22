@@ -62,11 +62,14 @@ func scene(_ name: String?) -> PosterScene {
   return s
 }
 
+/// Smooths and thickens representatives on the GPU (--cpu-leaves: directly on the CPU)
+let gpuLeaves: LeafEvaluator? = CommandLine.arguments.contains("--cpu-leaves") ? nil : try? LeafGenerator()
+
 /// Geometry cache shared by scenes with identical surfaces
 nonisolated(unsafe) var surfaces: [String: Surface] = [:]
 func surface(_ s: PosterScene) -> Surface {
   if let c = surfaces[s.geometryKey] { return c }
-  let built = buildSceneSurface(s)
+  let built = buildSceneSurface(s, leaves: gpuLeaves)
   surfaces[s.geometryKey] = built
   return built
 }
@@ -145,7 +148,7 @@ do {
       p.rearrange = nil
     }
     let start = Date()
-    let s = buildSurface(p)
+    let s = buildSurface(p, leaves: gpuLeaves)
     print("reps \(s.reps.count) (\(s.interiorCount) interior + \(s.boundaryCount) boundary), instances \(s.instanceCount), "
           + String(format: "%.2f s", Date().timeIntervalSince(start)))
     for (i, r) in s.reps.enumerated() {
@@ -187,7 +190,7 @@ do {
       var p = sc.surface
       p.analytic = analytic
       let start = Date()
-      let surf = buildSurface(p)
+      let surf = buildSurface(p, leaves: gpuLeaves)
       let built = Date().timeIntervalSince(start)
       let renderer = try Renderer(surface: surf, settings: RenderSettings(scene: sc))
       // Warm up, then time
@@ -304,7 +307,7 @@ do {
       p.nested = nested
       p.level = level
       let t0 = Date()
-      let surf = buildSurface(p)
+      let surf = buildSurface(p, leaves: gpuLeaves)
       let renderer = try Renderer(surface: surf, settings: RenderSettings(scene: sc))
       let built = Date().timeIntervalSince(t0)
       _ = renderer.render(camera: sc.camera, fullWidth: w, fullHeight: h, width: w, height: h, samples: 1, progress: false)

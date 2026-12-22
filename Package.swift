@@ -11,7 +11,7 @@ let package = Package(
     // Geometry: L-systems, branching meshes, patch instancing, Loop subdivision, thickening
     .target(name: "FractalGeometry"),
     // Metal path tracer, sun/sky model, images
-    .target(name: "FractalRender", dependencies: ["FractalGeometry"], resources: [.copy("Shaders.metal"), .copy("SelfSimilar.metal")]),
+    .target(name: "FractalRender", dependencies: ["FractalGeometry"], resources: [.copy("Shaders.metal"), .copy("SelfSimilar.metal"), .copy("Leaves.metal")]),
     // Interactive progressive viewer shared by the Mac tool and the iOS app (iOS/)
     .target(name: "FractalViewer", dependencies: ["FractalGeometry", "FractalRender"]),
     // Command line tool and Mac viewer

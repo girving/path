@@ -122,10 +122,12 @@ public struct Representatives {
   public var X: [SIMD3<Double>] = [], thick: [Double] = []
 }
 
-public func buildSurface(_ p: SurfaceParams) -> Surface {
-  if p.triangleLeaves { return finishSurface(p, buildTriangleRepresentatives(p)) }
+/// leaves: generates smoothed and thickened representatives from per connectivity tables (the GPU's
+/// LeafGenerator); nil smooths each one on the CPU
+public func buildSurface(_ p: SurfaceParams, leaves: LeafEvaluator? = nil) -> Surface {
+  if p.triangleLeaves { return finishSurface(p, buildTriangleRepresentatives(p), leaves: leaves) }
   let (r, rules) = buildRepresentativesSelfSimilar(p, flatLevels: p.nested ? 19 : nil)
-  var s = finishSurface(p, r)
+  var s = finishSurface(p, r, leaves: leaves)
   if p.nested {
     s.nested = rules
     // Patches at all levels: roots times 1 + b + ... + b^(levels-1)
@@ -226,11 +228,18 @@ func buildTriangleRepresentatives(_ p: SurfaceParams) -> Representatives {
   return r
 }
 
-func finishSurface(_ p: SurfaceParams, _ r: Representatives) -> Surface {
+func finishSurface(_ p: SurfaceParams, _ r: Representatives, leaves: LeafEvaluator? = nil) -> Surface {
   let count = r.count, ordered = r.reps, interiorCount = r.interiorCount, boundaryCount = r.boundaryCount
 
-  // Smooth and thicken each representative
+  // Smooth and thicken each representative: from connectivity tables when an evaluator is given (the analytic
+  // patches still come from the CPU), else directly
   let reps = timed("smooth+thicken") {
+    // Only triangle leaves: patch representatives' dense tables are far too large at poster depth
+    if let leaves, p.triangleLeaves, !p.analytic {
+      do { return try repGeometryByTopology(ordered, count: count, p: p, evaluator: leaves) } catch {
+        log("  leaf generation failed, smoothing on the CPU: \(error)")
+      }
+    }
     let n = ordered.count
     let out = UnsafeMutableBufferPointer<RepGeometry?>.allocate(capacity: n)
     out.initialize(repeating: nil)

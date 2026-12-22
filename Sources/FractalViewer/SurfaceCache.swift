@@ -1,20 +1,22 @@
 import Foundation
 import FractalGeometry
+import FractalRender
 
 /// Geometry shared between tabs with the same surface; concurrent requests for one surface build it once
 public final class SurfaceCache: @unchecked Sendable {
   public static let shared = SurfaceCache()
+  /// Smooths and thickens representatives on the GPU
+  static let leaves = try? LeafGenerator()
   private var cache: [String: Surface] = [:]
   private var pending: [String: NSCondition] = [:]
   private let lock = NSLock()
 
-  /// The scene as the viewer builds it. iPhone drops one subdivision level: the poster depth (smooth 5) takes
-  /// about 40 s and over 4 GB to build there, and the phone kills the app; one level less is a quarter of it.
+  /// The scene as the viewer builds it: triangle leaves (standard Loop rules, one shared leaf per distinct
+  /// triangle neighborhood, generated on the GPU), which build in about a second at poster depth instead of
+  /// tens of seconds and gigabytes per representative patch.
   public static func viewerScene(_ scene: PosterScene) -> PosterScene {
     var s = scene
-    #if os(iOS)
-    if s.sphereFlakeLevels == nil { s.surface.smooth = min(s.surface.smooth, 4) }
-    #endif
+    s.surface.triangleLeaves = true
     return s
   }
 
@@ -43,7 +45,7 @@ public final class SurfaceCache: @unchecked Sendable {
     let c = NSCondition()
     pending[key] = c
     lock.unlock()
-    let s = buildSceneSurface(scene)
+    let s = buildSceneSurface(scene, leaves: Self.leaves)
     lock.lock()
     cache[key] = s
     pending[key] = nil
