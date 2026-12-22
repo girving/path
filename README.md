@@ -1,6 +1,8 @@
 path
 ====
 
+[![build](https://github.com/girving/path/actions/workflows/build.yml/badge.svg)](https://github.com/girving/path/actions/workflows/build.yml)
+
 A GPU path tracer, in Swift and Metal, for the developed fractal surfaces of
 
 * [Geoffrey Irving and Henry Segerman, "Developing fractal curves"](http://naml.us/~irving/papers/irving_segerman2012_fractal.pdf)
