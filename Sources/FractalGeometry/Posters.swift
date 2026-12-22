@@ -176,7 +176,9 @@ public enum Posters {
 
   /// The Sierpinski tetrahedron in slightly rough gold
   public static let sierpinski: PosterScene = {
-    var camera = Camera(origin: SIMD3(4.6, -2.6, 1.5), target: SIMD3(0, 0, 0.7))
+    // Aim at the centroid (height 2·sqrt(2/3)/4), so orbiting turns the tetrahedron about its own center
+    let center = SIMD3<Double>(0, 0, sqrt(2.0 / 3) / 2)
+    var camera = Camera(origin: center + SIMD3(4.6, -2.6, 0.8), target: center)
     camera.fov = 40
     var s = PosterScene(name: "sierpinski", surface: SurfaceParams(type: .koch, level: 0), camera: camera,
                         sunDirection: SIMD3(0.3, -0.6, 0.75), material: .roughGold, width: 4000, height: 3000,
