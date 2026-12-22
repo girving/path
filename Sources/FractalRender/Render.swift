@@ -556,10 +556,15 @@ public final class Renderer: @unchecked Sendable {
     public func reset() {
       memset(buffer.contents(), 0, width * height * 16)
       samples = 0
+      traced = 0
       adaptive?.reset()
     }
     /// Per pixel adaptive sampling state, when enabled (Renderer.enableAdaptive)
     public var adaptive: Adaptive?
+    /// Samples actually traced, over all pixels (adaptive sampling stops tracing converged pixels)
+    public internal(set) var traced = 0
+    /// Average samples traced per pixel
+    public var averageSamples: Double { Double(traced) / Double(max(1, width * height)) }
     /// Averaged RGBA
     public func pixels() -> [SIMD4<Float>] {
       let p = buffer.contents().bindMemory(to: SIMD4<Float>.self, capacity: width * height)
@@ -581,23 +586,37 @@ public final class Renderer: @unchecked Sendable {
       self.pixels = pixels
       half = device.makeBuffer(length: pixels * 16, options: .storageModePrivate)!
       err = device.makeBuffer(length: pixels * 4, options: .storageModePrivate)!
+      completedCount = pixels
       mask = device.makeBuffer(length: pixels * 4, options: .storageModeShared)!
       list = device.makeBuffer(length: pixels * 4, options: .storageModePrivate)!
       count = device.makeBuffer(length: 4, options: .storageModeShared)!
       args = device.makeBuffer(length: 12, options: .storageModePrivate)!
       reset()
     }
-    /// Pixels still converging, as of the last completed update
-    public var activeCount: Int { compacted ? Int(count.contents().load(as: UInt32.self)) : pixels }
+    /// Pixels still converging, as of the last completed update (the count buffer itself is cleared and
+    /// refilled while an update runs, so it is read only once that command buffer completes)
+    public var activeCount: Int {
+      lock.lock()
+      defer { lock.unlock() }
+      return completedCount
+    }
+    var completedCount: Int
+    let lock = NSLock()
     func reset() {
       compacted = false
       updatedAt = 0
       let m = mask.contents().bindMemory(to: UInt32.self, capacity: pixels)
       for i in 0..<pixels { m[i] = 1 }
       count.contents().storeBytes(of: UInt32(pixels), as: UInt32.self)
+      lock.lock()
+      completedCount = pixels
+      generation += 1
+      lock.unlock()
       needsClear = true
     }
     var needsClear = true
+    /// Bumped by reset, so an update that completes after a reset doesn't overwrite the fresh count
+    var generation = 0
   }
 
   /// Turn on adaptive sampling for an accumulator: its samples also go into an even-sample buffer, and after
@@ -655,6 +674,14 @@ public final class Renderer: @unchecked Sendable {
     c.endEncoding()
     a.compacted = true
     a.updatedAt = acc.samples
+    a.lock.lock()
+    let generation = a.generation
+    a.lock.unlock()
+    cb.addCompletedHandler { _ in
+      a.lock.lock()
+      if a.generation == generation { a.completedCount = Int(a.count.contents().load(as: UInt32.self)) }
+      a.lock.unlock()
+    }
   }
 
   public func makeAccumulator(width: Int, height: Int) -> Accumulator {
@@ -733,6 +760,8 @@ public final class Renderer: @unchecked Sendable {
         e.endEncoding()
       }
     }
+    // As of the last completed update: an overcount while a newer update is in flight
+    acc.traced += (adaptive?.activeCount ?? acc.width * acc.height) * samples
     acc.samples += samples
     let enc = cb.makeComputeCommandEncoder()!
     enc.setComputePipelineState(pipeline)

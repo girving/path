@@ -335,10 +335,10 @@ public final class FractalView: MTKView, MTKViewDelegate {
       let gpu = statGPU.isEmpty ? 0 : statGPU.reduce(0, +) / Double(statGPU.count)
       let thermal = ["nominal", "fair", "serious", "critical"][ProcessInfo.processInfo.thermalState.rawValue]
       let active = 100 * Double(acc.adaptive?.activeCount ?? acc.width * acc.height) / Double(acc.width * acc.height)
-      perf(String(format: "%@ %@%@ %.1f fps, gpu %.1f ms avg %.1f max, %d spp %dx%d, %.1f%% active, thermal %@",
+      perf(String(format: "%@ %@%@ %.1f fps, gpu %.1f ms avg %.1f max, %.0f spp average (%d max) %dx%d, %.1f%% active, thermal %@",
                   scene.name, statMoving == statFrames ? "moving" : statMoving == 0 ? "refining" : "mixed",
                   denoise ? " denoised" : "", Double(statFrames) / dt, 1000 * gpu, 1000 * (statGPU.max() ?? 0),
-                  acc.samples, acc.width, acc.height, active, thermal))
+                  acc.averageSamples, acc.samples, acc.width, acc.height, active, thermal))
       statFrames = 0
       statMoving = 0
       statGPU = []
@@ -350,7 +350,7 @@ public final class FractalView: MTKView, MTKViewDelegate {
     let fps = Double(frameTimes.count) / max(1e-6, frameTimes.reduce(0, +))
     // Short enough for a phone in portrait: the scene menu already names the scene
     let state = moving ? "moving" : refineDone(acc) ? "done" : "refining"
-    var text = moving ? state : "\(state)  \(acc.samples) spp"
+    var text = moving ? state : String(format: "%@  %.0f spp", state, acc.averageSamples)
     if !moving, let a = acc.adaptive, a.updatedAt > 0, !refineDone(acc) {
       text += String(format: "  %.0f%% left", 100 * Double(a.activeCount) / Double(acc.width * acc.height))
     }
