@@ -597,11 +597,24 @@ kernel void pathTrace(constant Uniforms& U [[buffer(0)]],
                       device float4* gbuffer [[buffer(12)]],
                       device const Patch* patches [[buffer(13)]],
                       PatchTable table [[buffer(14), function_constant(analytic)]],
+                      device const uint* active [[buffer(15)]],
+                      device const uint* activeCount [[buffer(16)]],
+                      device float4* halfAccum [[buffer(17)]],
                       uint2 gid [[thread_position_in_grid]]) {
-  if (gid.x >= U.size.x || gid.y >= U.size.y) return;
-  uint pixelIndex = gid.y * U.size.x + gid.x;
-  uint2 pixel = gid + U.offset;
-  float4 sum = 0;
+  // Adaptive sampling (flag 8): a 1D grid over the list of pixels still converging
+  uint pixelIndex;
+  uint2 local;
+  if (U.flags & 8) {
+    if (gid.x >= activeCount[0]) return;
+    pixelIndex = active[gid.x];
+    local = uint2(pixelIndex % U.size.x, pixelIndex / U.size.x);
+  } else {
+    if (gid.x >= U.size.x || gid.y >= U.size.y) return;
+    local = gid;
+    pixelIndex = gid.y * U.size.x + gid.x;
+  }
+  uint2 pixel = local + U.offset;
+  float4 sum = 0, evenSum = 0;
 
   for (uint s = 0; s < U.samples; s++) {
     uint sampleIndex = U.sampleStart + s;
@@ -766,9 +779,96 @@ kernel void pathTrace(constant Uniforms& U [[buffer(0)]],
       d = wo;
       tmin = sideEps;
     }
-    if (all(isfinite(L))) sum += float4(L, alpha);
+    if (all(isfinite(L))) {
+      sum += float4(L, alpha);
+      if ((sampleIndex & 1) == 0) evenSum += float4(L, alpha);
+    }
   }
   accum[pixelIndex] += sum;
+  // Adaptive sampling (flag 16): the even samples alone, for a per pixel error estimate
+  if (U.flags & 16) halfAccum[pixelIndex] += evenSum;
+}
+
+// MARK: Adaptive sampling
+//
+// A pixel's error is estimated by comparing the mean of all its samples with the mean of its even samples
+// (their difference has about the standard deviation of the full mean), after tonemapping and an approximate
+// display gamma so that the threshold is in display units. Pixels whose error, averaged with their converging
+// neighbors', falls below the threshold retire for good; the rest are compacted, tile by tile in scan order,
+// into the list the path tracer runs over. Retired pixels keep their mean: each dispatch scales their sums up
+// by (n + k) / n, so every consumer can still divide by the image's sample count.
+
+struct AdaptiveParams {
+  uint2 size;
+  float n;          // Samples per pixel so far (sums divide by this)
+  float nEven;      // Even samples among them
+  float scale;      // Exposure: luminance multiplier before tonemapping
+  float invWhite2;  // 1 / white^2
+  float threshold;  // Retire below this error, in display units (0 to 1)
+  float factor;     // adaptiveScale: (n + k) / n
+};
+
+inline float3 adaptiveDisplay(float3 c, constant AdaptiveParams& P) {
+  float3 Ls = max(c, 0.0f) * P.scale;
+  return sqrt(min(Ls * (1 + Ls * P.invWhite2) / (1 + Ls), 1.0f));
+}
+
+kernel void adaptiveScale(constant AdaptiveParams& P [[buffer(0)]], device float4* accum [[buffer(1)]],
+                          device const uint* mask [[buffer(2)]], uint gid [[thread_position_in_grid]]) {
+  if (gid >= P.size.x * P.size.y || mask[gid]) return;
+  accum[gid] *= P.factor;
+}
+
+kernel void adaptiveError(constant AdaptiveParams& P [[buffer(0)]], device const float4* accum [[buffer(1)]],
+                          device const float4* halfAccum [[buffer(2)]], device const uint* mask [[buffer(3)]],
+                          device float* err [[buffer(4)]], uint gid [[thread_position_in_grid]]) {
+  if (gid >= P.size.x * P.size.y) return;
+  if (!mask[gid]) {
+    err[gid] = -1;
+    return;
+  }
+  float3 a = adaptiveDisplay(accum[gid].xyz / P.n, P), b = adaptiveDisplay(halfAccum[gid].xyz / P.nEven, P);
+  float3 d = abs(a - b);
+  err[gid] = max(d.x, max(d.y, d.z));
+}
+
+// Threadgroups are 8x8 tiles (two SIMD groups of 32)
+kernel void adaptiveCompact(constant AdaptiveParams& P [[buffer(0)]], device const float* err [[buffer(1)]],
+                            device uint* mask [[buffer(2)]], device uint* active [[buffer(3)]],
+                            device atomic_uint* count [[buffer(4)]], uint2 gid [[thread_position_in_grid]],
+                            uint lane [[thread_index_in_simdgroup]], uint group [[simdgroup_index_in_threadgroup]]) {
+  bool inside = gid.x < P.size.x && gid.y < P.size.y;
+  uint i = gid.y * P.size.x + gid.x;
+  bool keep = false;
+  if (inside && mask[i]) {
+    // Mean error over the converging pixels of the 3x3 neighborhood
+    float e = 0, m = 0;
+    for (int dy = -1; dy <= 1; dy++)
+      for (int dx = -1; dx <= 1; dx++) {
+        int2 q = int2(gid) + int2(dx, dy);
+        if (q.x < 0 || q.y < 0 || q.x >= int(P.size.x) || q.y >= int(P.size.y)) continue;
+        float v = err[q.y * P.size.x + q.x];
+        if (v >= 0) { e += v; m += 1; }
+      }
+    keep = e > P.threshold * m;
+    if (!keep) mask[i] = 0;
+  }
+  threadgroup uint sums[2];
+  threadgroup uint base;
+  uint prefix = simd_prefix_exclusive_sum(uint(keep));
+  uint total = simd_sum(uint(keep));
+  if (lane == 0) sums[group] = total;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (group == 0 && lane == 0) base = atomic_fetch_add_explicit(count, sums[0] + sums[1], memory_order_relaxed);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (keep) active[base + (group ? sums[0] : 0) + prefix] = i;
+}
+
+// Indirect dispatch arguments for the active list: threadgroups of 64
+kernel void adaptiveArgs(device const uint* count [[buffer(0)]], device uint* args [[buffer(1)]]) {
+  args[0] = (count[0] + 63) / 64;
+  args[1] = 1;
+  args[2] = 1;
 }
 
 // MARK: Display

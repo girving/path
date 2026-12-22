@@ -131,6 +131,7 @@ public final class Renderer: @unchecked Sendable {
   let remodulatePipeline: MTLComputePipelineState
   let temporalPipeline: MTLComputePipelineState
   let taaPipeline: MTLComputePipelineState
+  let adaptiveScalePipeline, adaptiveErrorPipeline, adaptiveCompactPipeline, adaptiveArgsPipeline: MTLComputePipelineState
   /// Bound in place of a G-buffer when none is written
   let dummyBuffer: MTLBuffer
   let positions: MTLBuffer
@@ -216,6 +217,13 @@ public final class Renderer: @unchecked Sendable {
     remodulatePipeline = try device.makeComputePipelineState(function: library.makeFunction(name: "remodulate")!)
     temporalPipeline = try device.makeComputePipelineState(function: library.makeFunction(name: "temporal")!)
     taaPipeline = try device.makeComputePipelineState(function: library.makeFunction(name: "taa")!)
+    func plain(_ name: String) throws -> MTLComputePipelineState {
+      try device.makeComputePipelineState(function: library.makeFunction(name: name)!)
+    }
+    adaptiveScalePipeline = try plain("adaptiveScale")
+    adaptiveErrorPipeline = try plain("adaptiveError")
+    adaptiveCompactPipeline = try plain("adaptiveCompact")
+    adaptiveArgsPipeline = try plain("adaptiveArgs")
     dummyBuffer = device.makeBuffer(length: 32, options: .storageModePrivate)!
 
     // Geometry buffers
@@ -548,13 +556,105 @@ public final class Renderer: @unchecked Sendable {
     public func reset() {
       memset(buffer.contents(), 0, width * height * 16)
       samples = 0
+      adaptive?.reset()
     }
+    /// Per pixel adaptive sampling state, when enabled (Renderer.enableAdaptive)
+    public var adaptive: Adaptive?
     /// Averaged RGBA
     public func pixels() -> [SIMD4<Float>] {
       let p = buffer.contents().bindMemory(to: SIMD4<Float>.self, capacity: width * height)
       let s = 1 / Float(max(1, samples))
       return (0..<(width * height)).map { p[$0] * s }
     }
+  }
+
+  /// Adaptive sampling state for one accumulator: even-sample sums, per pixel error, which pixels still converge,
+  /// and the compacted list of those pixels with its length and indirect dispatch arguments
+  public final class Adaptive: @unchecked Sendable {
+    let half, err, mask, list, count, args: MTLBuffer
+    let pixels: Int
+    /// Whether the list has been built (until then every pixel is traced)
+    var compacted = false
+    /// Samples at the last update
+    public internal(set) var updatedAt = 0
+    init(device: MTLDevice, pixels: Int) {
+      self.pixels = pixels
+      half = device.makeBuffer(length: pixels * 16, options: .storageModePrivate)!
+      err = device.makeBuffer(length: pixels * 4, options: .storageModePrivate)!
+      mask = device.makeBuffer(length: pixels * 4, options: .storageModeShared)!
+      list = device.makeBuffer(length: pixels * 4, options: .storageModePrivate)!
+      count = device.makeBuffer(length: 4, options: .storageModeShared)!
+      args = device.makeBuffer(length: 12, options: .storageModePrivate)!
+      reset()
+    }
+    /// Pixels still converging, as of the last completed update
+    public var activeCount: Int { compacted ? Int(count.contents().load(as: UInt32.self)) : pixels }
+    func reset() {
+      compacted = false
+      updatedAt = 0
+      let m = mask.contents().bindMemory(to: UInt32.self, capacity: pixels)
+      for i in 0..<pixels { m[i] = 1 }
+      count.contents().storeBytes(of: UInt32(pixels), as: UInt32.self)
+      needsClear = true
+    }
+    var needsClear = true
+  }
+
+  /// Turn on adaptive sampling for an accumulator: its samples also go into an even-sample buffer, and after
+  /// encodeAdaptiveUpdate only pixels still converging are traced
+  public func enableAdaptive(_ acc: Accumulator) {
+    if acc.adaptive == nil { acc.adaptive = Adaptive(device: device, pixels: acc.width * acc.height) }
+  }
+
+  struct AdaptiveParams {
+    var size: SIMD2<UInt32>
+    var n, nEven, scale, invWhite2, threshold, factor: Float
+  }
+
+  func adaptiveParams(_ acc: Accumulator) -> AdaptiveParams {
+    AdaptiveParams(size: SIMD2(UInt32(acc.width), UInt32(acc.height)), n: Float(acc.samples),
+                   nEven: Float((acc.samples + 1) / 2), scale: 1, invWhite2: 0, threshold: 0, factor: 1)
+  }
+
+  /// Estimate each converging pixel's error, retire those below `threshold` (display units, with the viewer's
+  /// exposure), and rebuild the list of the rest
+  public func encodeAdaptiveUpdate(_ cb: MTLCommandBuffer, acc: Accumulator, key: Float, white: Float,
+                                   threshold: Float) {
+    guard let a = acc.adaptive, acc.samples > 0 else { return }
+    var P = adaptiveParams(acc)
+    P.scale = key
+    P.invWhite2 = 1 / (white * white)
+    P.threshold = threshold
+    let n = a.pixels
+    let enc = cb.makeComputeCommandEncoder()!
+    enc.setComputePipelineState(adaptiveErrorPipeline)
+    enc.setBytes(&P, length: MemoryLayout<AdaptiveParams>.stride, index: 0)
+    enc.setBuffer(acc.buffer, offset: 0, index: 1)
+    enc.setBuffer(a.half, offset: 0, index: 2)
+    enc.setBuffer(a.mask, offset: 0, index: 3)
+    enc.setBuffer(a.err, offset: 0, index: 4)
+    enc.dispatchThreads(MTLSize(width: n, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
+    enc.endEncoding()
+    let blit = cb.makeBlitCommandEncoder()!
+    blit.fill(buffer: a.count, range: 0..<4, value: 0)
+    blit.endEncoding()
+    let c = cb.makeComputeCommandEncoder()!
+    c.setComputePipelineState(adaptiveCompactPipeline)
+    c.setBytes(&P, length: MemoryLayout<AdaptiveParams>.stride, index: 0)
+    c.setBuffer(a.err, offset: 0, index: 1)
+    c.setBuffer(a.mask, offset: 0, index: 2)
+    c.setBuffer(a.list, offset: 0, index: 3)
+    c.setBuffer(a.count, offset: 0, index: 4)
+    c.dispatchThreads(MTLSize(width: acc.width, height: acc.height, depth: 1),
+                      threadsPerThreadgroup: MTLSize(width: 8, height: 8, depth: 1))
+    c.memoryBarrier(scope: .buffers)
+    c.setComputePipelineState(adaptiveArgsPipeline)
+    c.setBuffer(a.count, offset: 0, index: 0)
+    c.setBuffer(a.args, offset: 0, index: 1)
+    c.dispatchThreads(MTLSize(width: 1, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 1, height: 1, depth: 1))
+    c.endEncoding()
+    a.compacted = true
+    a.updatedAt = acc.samples
   }
 
   public func makeAccumulator(width: Int, height: Int) -> Accumulator {
@@ -609,6 +709,30 @@ public final class Renderer: @unchecked Sendable {
       u.flags |= 4
       u.jitter = jitter
     }
+    let adaptive = acc.adaptive
+    if let a = adaptive {
+      u.flags |= 16
+      if a.needsClear {
+        let blit = cb.makeBlitCommandEncoder()!
+        blit.fill(buffer: a.half, range: 0..<a.half.length, value: 0)
+        blit.endEncoding()
+        a.needsClear = false
+      }
+      if a.compacted {
+        u.flags |= 8
+        // Retired pixels keep their means as the sample count grows
+        var P = adaptiveParams(acc)
+        P.factor = Float(acc.samples + samples) / Float(acc.samples)
+        let e = cb.makeComputeCommandEncoder()!
+        e.setComputePipelineState(adaptiveScalePipeline)
+        e.setBytes(&P, length: MemoryLayout<AdaptiveParams>.stride, index: 0)
+        e.setBuffer(acc.buffer, offset: 0, index: 1)
+        e.setBuffer(a.mask, offset: 0, index: 2)
+        e.dispatchThreads(MTLSize(width: a.pixels, height: 1, depth: 1),
+                          threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
+        e.endEncoding()
+      }
+    }
     acc.samples += samples
     let enc = cb.makeComputeCommandEncoder()!
     enc.setComputePipelineState(pipeline)
@@ -623,8 +747,16 @@ public final class Renderer: @unchecked Sendable {
     enc.setBuffer(acc.buffer, offset: 0, index: 11)
     enc.setBuffer(gbuffer?.buffer ?? dummyBuffer, offset: 0, index: 12)
     bindAnalytic(enc, pathTable)
-    let tg = MTLSize(width: 8, height: 8, depth: 1)
-    enc.dispatchThreads(MTLSize(width: acc.width, height: acc.height, depth: 1), threadsPerThreadgroup: tg)
+    enc.setBuffer(adaptive?.list ?? dummyBuffer, offset: 0, index: 15)
+    enc.setBuffer(adaptive?.count ?? dummyBuffer, offset: 0, index: 16)
+    enc.setBuffer(adaptive?.half ?? dummyBuffer, offset: 0, index: 17)
+    if let a = adaptive, a.compacted {
+      enc.dispatchThreadgroups(indirectBuffer: a.args, indirectBufferOffset: 0,
+                               threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
+    } else {
+      let tg = MTLSize(width: 8, height: 8, depth: 1)
+      enc.dispatchThreads(MTLSize(width: acc.width, height: acc.height, depth: 1), threadsPerThreadgroup: tg)
+    }
     enc.endEncoding()
   }
 

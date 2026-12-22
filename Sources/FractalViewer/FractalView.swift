@@ -50,10 +50,24 @@ public final class FractalView: MTKView, MTKViewDelegate {
   var lastFrame = Date()
   /// Stop refining here. The phone stops sooner to save battery and heat.
   public var maxSamples: Int
+  /// Adaptive sampling: a pixel stops getting samples once its estimated error (in display units, 0 to 1, after
+  /// tonemapping and an approximate gamma) falls below this; 0 traces every pixel to maxSamples
+  public var adaptiveThreshold: Float = 0.002
+  /// Samples before any pixel may retire
+  public var adaptiveMinSamples = 32
+
+  /// Whether the still image needs no more samples: every pixel converged, or maxSamples reached
+  func refineDone(_ acc: Renderer.Accumulator) -> Bool {
+    acc.samples >= maxSamples || (acc.adaptive.map { $0.updatedAt > 0 && $0.activeCount == 0 } ?? false)
+  }
   /// Linear downscale while moving
   public var previewScale: Int
   /// Rough per frame work while refining
   public var pathsPerFrame = 2_000_000
+  /// Scales pathsPerFrame to keep refining frames near refineFrameTime of GPU time: the pixels left late in
+  /// adaptive sampling (glints, edges) cost several times an average path
+  var pathScale = 1.0
+  public var refineFrameTime = 0.025
   // Performance log, once a second while drawing: stdout (devicectl --console) and the unified log
   // (subsystem com.example.path, category perf)
   static let perfLogger = Logger(subsystem: "com.example.path", category: "perf")
@@ -110,7 +124,12 @@ public final class FractalView: MTKView, MTKViewDelegate {
     #else
     let bottom = status.bottomAnchor.constraint(equalTo: safeAreaLayoutGuide.bottomAnchor, constant: -8)
     #endif
-    NSLayoutConstraint.activate([status.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8), bottom])
+    #if os(iOS)
+    status.adjustsFontSizeToFitWidth = true
+    status.minimumScaleFactor = 0.6
+    #endif
+    NSLayoutConstraint.activate([status.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8), bottom,
+                                 status.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -8)])
   }
 
   func setStatus(_ s: String) {
@@ -212,7 +231,7 @@ public final class FractalView: MTKView, MTKViewDelegate {
       shownSamples = -1
     }
     // A converged image that is already on screen needs no more work
-    if !moving, let full, full.width == w, full.height == h, full.samples >= maxSamples, shownSamples == full.samples {
+    if !moving, let full, full.width == w, full.height == h, refineDone(full), shownSamples == full.samples {
       return
     }
     guard let drawable = currentDrawable else { return }
@@ -254,17 +273,24 @@ public final class FractalView: MTKView, MTKViewDelegate {
     } else {
       if full == nil || full!.width != w || full!.height != h {
         full = renderer.makeAccumulator(width: w, height: h)
+        if adaptiveThreshold > 0 { renderer.enableAdaptive(full!) }
         fullG = renderer.makeGBuffer(width: w, height: h)
         fullOut = renderer.makeAccumulator(width: w, height: h)
       }
       acc = full!
-      if acc.samples < maxSamples {
-        // Grow samples per frame as the image settles, but keep each frame near pathsPerFrame so that the
-        // view stays responsive when the next drag starts
-        let budget = max(1, pathsPerFrame / (w * h))
+      if !refineDone(acc) {
+        // Grow samples per frame as the image settles, but keep each frame near pathsPerFrame (over the pixels
+        // still converging) so that the view stays responsive when the next drag starts
+        let paths = Int(Double(pathsPerFrame) * pathScale)
+        let budget = max(1, paths / max(1, acc.adaptive?.activeCount ?? (w * h)))
         let n = min(maxSamples - acc.samples, acc.samples < 4 ? 1 : min(budget, acc.samples / 4))
         renderer.encode(cb, camera: camera, fullWidth: w, fullHeight: h, acc: acc, samples: n,
                         gbuffer: acc.samples == 0 ? fullG : nil)
+        // Retire converged pixels: first after adaptiveMinSamples, then every eighth of the samples so far
+        if let a = acc.adaptive, let ex = exposure, acc.samples >= adaptiveMinSamples,
+           acc.samples - a.updatedAt >= max(8, acc.samples / 8) {
+          renderer.encodeAdaptiveUpdate(cb, acc: acc, key: ex.scale, white: ex.white, threshold: adaptiveThreshold)
+        }
       }
       shown = acc
       if denoise && acc.samples < handoffSamples {
@@ -283,12 +309,14 @@ public final class FractalView: MTKView, MTKViewDelegate {
     cb.present(drawable)
     inFlight += 1
     let name = scene.name
+    let refining = !moving && acc.samples >= 4
     cb.addCompletedHandler { cb in
       let gpu = cb.gpuEndTime - cb.gpuStartTime
       if let e = cb.error { print("\(name): GPU error: \(e)"); FractalView.perfLogger.error("\(name, privacy: .public): GPU error: \(String(describing: e), privacy: .public)") }
       Task { @MainActor in
         self.inFlight -= 1
         self.statGPU.append(gpu)
+        if refining && gpu > 0 { self.pathScale = min(8, max(0.05, self.pathScale * min(1.25, max(0.5, self.refineFrameTime / gpu)))) }
       }
     }
     cb.commit()
@@ -306,10 +334,11 @@ public final class FractalView: MTKView, MTKViewDelegate {
       let dt = now.timeIntervalSince(statStart)
       let gpu = statGPU.isEmpty ? 0 : statGPU.reduce(0, +) / Double(statGPU.count)
       let thermal = ["nominal", "fair", "serious", "critical"][ProcessInfo.processInfo.thermalState.rawValue]
-      perf(String(format: "%@ %@%@ %.1f fps, gpu %.1f ms avg %.1f max, %d spp %dx%d, thermal %@", scene.name,
-                  statMoving == statFrames ? "moving" : statMoving == 0 ? "refining" : "mixed",
+      let active = 100 * Double(acc.adaptive?.activeCount ?? acc.width * acc.height) / Double(acc.width * acc.height)
+      perf(String(format: "%@ %@%@ %.1f fps, gpu %.1f ms avg %.1f max, %d spp %dx%d, %.1f%% active, thermal %@",
+                  scene.name, statMoving == statFrames ? "moving" : statMoving == 0 ? "refining" : "mixed",
                   denoise ? " denoised" : "", Double(statFrames) / dt, 1000 * gpu, 1000 * (statGPU.max() ?? 0),
-                  acc.samples, acc.width, acc.height, thermal))
+                  acc.samples, acc.width, acc.height, active, thermal))
       statFrames = 0
       statMoving = 0
       statGPU = []
@@ -319,9 +348,13 @@ public final class FractalView: MTKView, MTKViewDelegate {
     lastFrame = now
     if frameTimes.count > 30 { frameTimes.removeFirst() }
     let fps = Double(frameTimes.count) / max(1e-6, frameTimes.reduce(0, +))
-    setStatus(String(format: "%@  %@%@  %d spp  %dx%d  %.0f fps", scene.name, denoise ? "denoised " : "",
-                     moving ? "moving" : acc.samples >= maxSamples ? "done" : "refining",
-                     acc.samples, acc.width, acc.height, fps))
+    // Short enough for a phone in portrait: the scene menu already names the scene
+    let state = moving ? "moving" : refineDone(acc) ? "done" : "refining"
+    var text = moving ? state : "\(state)  \(acc.samples) spp"
+    if !moving, let a = acc.adaptive, a.updatedAt > 0, !refineDone(acc) {
+      text += String(format: "  %.0f%% left", 100 * Double(a.activeCount) / Double(acc.width * acc.height))
+    }
+    setStatus(" " + text + String(format: "  %.0f fps ", fps))
   }
 
   /// Reinhard parameters from the current image (key 0.3, as the posters), computed once per view

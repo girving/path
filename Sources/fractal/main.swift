@@ -401,6 +401,63 @@ do {
     try ref.tonemapped(key: key).writePNG(dir.appendingPathComponent("\(s.name)-ref.png"))
     print("\(s.name): \(compare(image, ref, key: key))")
 
+  case "adaptive":
+    // Adaptive vs fixed sampling at equal paths, against a converged render: display-space error (mean and
+    // 99.9th percentile, in 8 bit units) and paths traced
+    let s = scene(opts.positional.first)
+    let w = opts.int("width") ?? s.width / 4, h = opts.int("height") ?? s.height / 4
+    let renderer = try Renderer(surface: surface(s), settings: RenderSettings(scene: s))
+    let truthSpp = opts.int("truth") ?? 4096
+    renderer.seed = 99
+    let truth = renderer.render(camera: s.camera, fullWidth: w, fullHeight: h, width: w, height: h,
+                                samples: truthSpp).pixels()
+    renderer.seed = 1
+    let ex = FloatImage(width: w, height: h, pixels: truth).reinhardParameters(key: 0.3)
+    func display(_ c: SIMD4<Float>) -> SIMD3<Float> {
+      let L = simd_max(SIMD3(c.x, c.y, c.z), .zero) * ex.scale
+      return simd_min(L * (1 + L / (ex.white * ex.white)) / (1 + L), SIMD3(repeating: 1)).squareRoot()
+    }
+    let truthD = truth.map(display)
+    func errors(_ px: [SIMD4<Float>]) -> String {
+      var e = zip(px, truthD).map { simd_reduce_max(simd_abs(display($0) - $1)) * 255 }
+      let mean = e.reduce(0, +) / Float(e.count)
+      e.sort()
+      return String(format: "mean %.3f, p99 %.2f, p99.9 %.2f /255", mean, e[e.count * 99 / 100], e[e.count * 999 / 1000])
+    }
+    let threshold = Float(opts.flags["threshold"].flatMap(Double.init) ?? 0.004)
+    let maxSpp = opts.int("spp") ?? 4096
+    let acc = renderer.makeAccumulator(width: w, height: h)
+    renderer.enableAdaptive(acc)
+    var paths = 0
+    let start = Date()
+    while acc.samples < maxSpp && acc.adaptive!.activeCount > 0 {
+      let active = acc.adaptive!.activeCount
+      let n = min(maxSpp - acc.samples, acc.samples < 4 ? 1 : max(1, acc.samples / 4))
+      let cb = renderer.makeCommandBuffer()
+      renderer.encode(cb, camera: s.camera, fullWidth: w, fullHeight: h, acc: acc, samples: n)
+      paths += active * n
+      if acc.samples >= 32 { renderer.encodeAdaptiveUpdate(cb, acc: acc, key: ex.scale, white: ex.white, threshold: threshold) }
+      let t0 = Date()
+      cb.commit()
+      cb.waitUntilCompleted()
+      let dt = Date().timeIntervalSince(t0)
+      if opts.flags["verbose"] != nil {
+        print(String(format: "  %d spp: %d active, %d samples in %.1f ms, %.0f Mpaths/s", acc.samples,
+                     acc.adaptive!.activeCount, n, 1000 * dt, Double(active * n) / dt / 1e6))
+      }
+    }
+    let t = Date().timeIntervalSince(start)
+    let equalSpp = max(1, Int((Double(paths) / Double(w * h)).rounded()))
+    print(String(format: "%@ %dx%d, threshold %.4f: adaptive stopped at %d spp (%d active), %.1f paths/pixel, %.2f s",
+                 s.name, w, h, threshold, acc.samples, acc.adaptive!.activeCount, Double(paths) / Double(w * h), t))
+    print("  adaptive:        \(errors(acc.pixels()))")
+    let fixed = renderer.render(camera: s.camera, fullWidth: w, fullHeight: h, width: w, height: h, samples: equalSpp,
+                                progress: false)
+    print("  fixed \(equalSpp) spp:  \(errors(fixed.pixels()))")
+    let fixedFull = renderer.render(camera: s.camera, fullWidth: w, fullHeight: h, width: w, height: h,
+                                    samples: acc.samples, progress: false)
+    print("  fixed \(acc.samples) spp: \(errors(fixedFull.pixels()))")
+
   case "noise":
     // Compare two renders with independent seeds against each other. If the reference has N times our
     // samples, pure noise predicts a reference comparison error of this self error times sqrt((1 + 1/N) / 2).
