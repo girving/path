@@ -137,6 +137,8 @@ public final class Renderer: @unchecked Sendable {
   let normals: MTLBuffer
   let indices: MTLBuffer
   let repInfo: MTLBuffer
+  /// First rep info entry holding a patch color (triangle leaves)
+  var colorBase = 0
   /// Analytic mode: quartic patches (64 floats each), their bounding boxes, and intersection function tables
   let analytic: Bool
   var patchBuffer: MTLBuffer?
@@ -272,6 +274,14 @@ public final class Renderer: @unchecked Sendable {
     positions = device.makeBuffer(bytes: P, length: P.count * 4, options: .storageModeShared)!
     normals = device.makeBuffer(bytes: N, length: N.count * 4, options: .storageModeShared)!
     indices = device.makeBuffer(bytes: I, length: I.count * 4, options: .storageModeShared)!
+    // Triangle leaves: patch colors as extra entries, which instances name in the high bits of their user IDs
+    colorBase = infos.count
+    if let n = surface.colorCount {
+      for c in patchColors(count: n, seed: settings.colorSeed) {
+        infos.append(RepInfo(vertexOffset: 0, indexOffset: 0, color: SIMD4(Float(c.x), Float(c.y), Float(c.z), 1)))
+      }
+    }
+    precondition(infos.count < 0xffff, "rep and color entries must fit in 16 bits")
     repInfo = device.makeBuffer(bytes: infos, length: infos.count * MemoryLayout<RepInfo>.stride,
                                 options: .storageModeShared)!
     let table = gaussianFilterTable()
@@ -365,7 +375,7 @@ public final class Renderer: @unchecked Sendable {
     var k = 0
     let G = surface.groundTransform
     for (r, rep) in surface.reps.enumerated() {
-      for A in rep.transforms {
+      for (j, A) in rep.transforms.enumerated() {
         let M = G * A
         var d = MTLAccelerationStructureUserIDInstanceDescriptor()
         d.transformationMatrix = MTLPackedFloat4x3(columns: (
@@ -377,7 +387,7 @@ public final class Renderer: @unchecked Sendable {
         d.mask = 0xff
         d.intersectionFunctionTableOffset = 0
         d.accelerationStructureIndex = UInt32(r)
-        d.userID = UInt32(r)
+        d.userID = UInt32(r) | (rep.colors.map { UInt32(colorBase + Int($0[j]) + 1) << 16 } ?? 0)
         inst[k] = d
         k += 1
       }

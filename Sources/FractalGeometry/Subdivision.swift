@@ -1,5 +1,8 @@
 // Modified Loop subdivision, ported from geode's TriangleSubdivision (including its boundary and
-// extraordinary vertex rules, which enlarge the stencil around irregular vertices)
+// extraordinary vertex rules, which enlarge the stencil around irregular vertices), and standard Loop
+// subdivision (Loop's vertex weights and the regular edge rule everywhere). Under the standard rules a
+// triangle's subdivided surface depends only on the vertices adjacent to its corners, so triangles with the
+// same such neighborhood (up to similarity) can share one mesh.
 
 import Foundation
 import simd
@@ -31,6 +34,12 @@ func newLoopAlpha(_ n: Int) -> Double {
   return 1 - l * (4 + l * (5 * l - 8)) / (2 * (1 - l)) + l * l
 }
 
+/// Loop's own vertex weight: alpha = 1 - n beta with beta = (5/8 - (3/8 + cos(2 pi / n) / 4)^2) / n
+func standardLoopAlpha(_ n: Int) -> Double {
+  let c = 0.375 + 0.25 * cos(2 * .pi / Double(n))
+  return 1 - (0.625 - c * c)
+}
+
 func newLoopBeta(_ n: Int) -> Double {
   if n >= 1 && n <= 10 { return loopBeta[n - 1] }
   let l = lambda(n)
@@ -54,7 +63,7 @@ public struct TriangleSubdivision {
   let cols: [Int32]
   let weights: [Double]
 
-  public init(_ coarse: TriangleSoup, corners: Set<Int32> = []) {
+  public init(_ coarse: TriangleSoup, corners: Set<Int32> = [], standard: Bool = false) {
     self.coarse = coarse
     let (segments, segIndex) = coarse.segmentIndex()
     let offset = coarse.nodes
@@ -71,6 +80,16 @@ public struct TriangleSubdivision {
       fineTris.append(Tri(e0, e1, e2))
     }
     fine = TriangleSoup(fineTris)
+    // The vertices opposite each interior edge, for the standard edge rule
+    var opposite = [SIMD2<Int32>](repeating: SIMD2(-1, -1), count: standard ? segments.count : 0)
+    if standard {
+      for t in coarse.tris {
+        for (a, b, c) in [(t.x, t.y, t.z), (t.y, t.z, t.x), (t.z, t.x, t.y)] {
+          let i = Int(segIndex.get(min(a, b), max(a, b))!)
+          if opposite[i].x < 0 { opposite[i].x = c } else { opposite[i].y = c }
+        }
+      }
+    }
 
     // Weights
     let neighbors = coarse.sortedNeighbors()
@@ -117,7 +136,7 @@ public struct TriangleSubdivision {
         row[bi[0], default: 0] += 0.125
         row[bi[1], default: 0] += 0.125
       } else {
-        let alpha = newLoopAlpha(ni.count)
+        let alpha = standard ? standardLoopAlpha(ni.count) : newLoopAlpha(ni.count)
         row[Int32(i)] = alpha
         let other = (1 - alpha) / Double(ni.count)
         for j in ni { row[j] = other }
@@ -130,6 +149,12 @@ public struct TriangleSubdivision {
       if !b0.isEmpty && !b1.isEmpty && b0.contains(e.y) {
         row[e.x] = 0.5
         row[e.y] = 0.5
+      } else if standard {
+        let o = opposite[Int(segIndex.get(min(e.x, e.y), max(e.x, e.y))!)]
+        row[e.x] = 0.375
+        row[e.y] = 0.375
+        row[o.x] = 0.125
+        row[o.y] = 0.125
       } else if n[0].count == 6 && n[1].count == 6 {
         let j = n[0].firstIndex(of: e.y)!
         let c0 = n[0][(j + 5) % 6], c1 = n[0][(j + 1) % 6]
@@ -183,12 +208,12 @@ extension SIMD3<Double>: SIMDScalarOrVector {
 }
 
 /// Apply `levels` rounds of Loop subdivision to a mesh with positions and thicknesses
-public func loopSmooth(_ mesh: TriangleSoup, _ X: [SIMD3<Double>], _ thick: [Double], levels: Int)
-  -> (TriangleSoup, [SIMD3<Double>], [Double])
+public func loopSmooth(_ mesh: TriangleSoup, _ X: [SIMD3<Double>], _ thick: [Double], levels: Int,
+                       standard: Bool = false) -> (TriangleSoup, [SIMD3<Double>], [Double])
 {
   var mesh = mesh, X = X, thick = thick
   for _ in 0..<levels {
-    let sub = TriangleSubdivision(mesh)
+    let sub = TriangleSubdivision(mesh, standard: standard)
     X = sub.apply(X)
     thick = sub.apply(thick)
     mesh = sub.fine

@@ -22,6 +22,10 @@ public struct SurfaceParams: Sendable, Hashable {
   public var analytic = false
   /// Render with nested instancing from the self-similar rules, so depth costs no memory
   public var nested = false
+  /// Standard Loop subdivision, with single triangles as the instanced pieces: a triangle's subdivided surface
+  /// then depends only on the vertices adjacent to its corners, so far fewer distinct pieces need meshes
+  /// (Gosper: 1116 at any depth, against 1338 patches of 8 triangles). Colors stay per patch representative.
+  public var triangleLeaves = false
 
   public init(type: FractalType, level: Int) {
     self.type = type
@@ -33,6 +37,7 @@ public struct SurfaceParams: Sendable, Hashable {
   public var key: String {
     "\(type.rawValue)-l\(level)-s\(scaleLevel)-sm\(smooth)-cs\(cornerShift)-sz\(size)-t\(thickness)-ta\(thicknessAlpha)"
       + "-z\(zScale)-b\(borderLayers)-r\(twoRing)-ra\(rearrange.map { "\($0.0),\($0.1)" } ?? "")-q\(rotation)" + (analytic ? "-analytic" : "") + (nested ? "-nested" : "")
+      + (triangleLeaves ? "-tri" : "")
   }
 }
 
@@ -45,6 +50,8 @@ public struct Surface: Sendable {
   public var patchCount: Int
   /// Nested instancing: the self-similar rules, instead of flat transforms (which then only cover the top levels)
   public var nested: NestedRules? = nil
+  /// Number of patch colors, when reps carry per-instance color indices (triangle leaves)
+  public var colorCount: Int? = nil
 
   public var instanceCount: Int { nested != nil ? patchCount : reps.reduce(0) { $0 + $1.transforms.count } }
 }
@@ -108,9 +115,15 @@ public struct Representatives {
   public var patchRep: [Int32] = []
   public var patchTransform: [Mat4] = []
   public var branching = 0, base = 0, closed = false
+  /// Number of patch colors, when reps carry per-instance color indices (triangle leaves)
+  public var colorCount: Int? = nil
+  /// The branching mesh this came from, with positions and thicknesses
+  public var mesh: TriangleSoup? = nil
+  public var X: [SIMD3<Double>] = [], thick: [Double] = []
 }
 
 public func buildSurface(_ p: SurfaceParams) -> Surface {
+  if p.triangleLeaves { return finishSurface(p, buildTriangleRepresentatives(p)) }
   let (r, rules) = buildRepresentativesSelfSimilar(p, flatLevels: p.nested ? 19 : nil)
   var s = finishSurface(p, r)
   if p.nested {
@@ -185,7 +198,32 @@ func buildRepresentatives(_ p: SurfaceParams, meshLevel: Int) -> Representatives
   }
   return Representatives(reps: ordered, count: count, interiorCount: interior.count, boundaryCount: boundary.count,
                          patchCount: mesh.tris.count / count, patchRep: finalRep, patchTransform: patchTransform,
-                         branching: branching, base: base, closed: closed)
+                         branching: branching, base: base, closed: closed, mesh: mesh, X: X, thick: thick)
+}
+
+/// Single triangles of the branching mesh as representatives (standard Loop rules), each instance carrying the
+/// color index of its patch's representative so that colors match the patch build
+func buildTriangleRepresentatives(_ p: SurfaceParams) -> Representatives {
+  let patches = buildRepresentatives(p)
+  let mesh = patches.mesh!
+  let (interior, boundary, triRep, triTransform) = timed("classify triangles") {
+    classifyLoopPatches(mesh, patches.X, patches.thick, count: 1, twoRing: false, standard: true)
+  }
+  var reps = interior + boundary
+  for i in reps.indices {
+    reps[i].transforms = []
+    reps[i].colors = []
+  }
+  for t in 0..<mesh.tris.count {
+    let r = Int(triRep[t])
+    reps[r].transforms.append(triTransform[t])
+    reps[r].colors!.append(patches.patchRep[t / patches.count])
+  }
+  log("  triangle representatives = \(interior.count) interior + \(boundary.count) boundary")
+  var r = Representatives(reps: reps, count: 1, interiorCount: interior.count, boundaryCount: boundary.count,
+                          patchCount: mesh.tris.count)
+  r.colorCount = patches.reps.count
+  return r
 }
 
 func finishSurface(_ p: SurfaceParams, _ r: Representatives) -> Surface {
@@ -199,7 +237,8 @@ func finishSurface(_ p: SurfaceParams, _ r: Representatives) -> Surface {
     defer { out.deallocate() }
     DispatchQueue.concurrentPerform(iterations: n) { r in
       var g = buildRepGeometry(ordered[r], count: count, smooth: p.smooth, thickness: p.thickness != 0,
-                               layers: p.borderLayers)
+                               layers: p.borderLayers, standard: p.triangleLeaves)
+      g.colors = ordered[r].colors
       if p.analytic {
         g.patches = analyticPatches(ordered[r], count: count, split: analyticSplit)
         g.thick = p.thickness != 0
@@ -216,8 +255,10 @@ func finishSurface(_ p: SurfaceParams, _ r: Representatives) -> Surface {
   log(String(format: "  min dot = %.17g", minDot))
   let t = -(R * (minDot * up))
   let G = Mat4(columns: (SIMD4(R.columns.0, 0), SIMD4(R.columns.1, 0), SIMD4(R.columns.2, 0), SIMD4(t, 1)))
-  return Surface(reps: reps, groundTransform: G, interiorCount: interiorCount, boundaryCount: boundaryCount,
-                 patchCount: r.patchCount)
+  var surface = Surface(reps: reps, groundTransform: G, interiorCount: interiorCount, boundaryCount: boundaryCount,
+                        patchCount: r.patchCount)
+  surface.colorCount = r.colorCount
+  return surface
 }
 
 func minInstanceDot(_ reps: [RepGeometry], up: SIMD3<Double>) -> Double {

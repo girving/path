@@ -15,6 +15,8 @@ public struct Representative {
   public var X: [SIMD3<Double>]
   public var thick: [Double]
   public var transforms: [Mat4]
+  /// Per instance color index, when colors come from elsewhere (triangle leaves); nil: the rep's own color
+  public var colors: [Int32]? = nil
 }
 
 /// Final renderable geometry for one representative, in its normalized coordinates
@@ -24,6 +26,8 @@ public struct RepGeometry: Sendable {
   public var tris: [Tri]
   public var transforms: [Mat4]
   public var boundary: Bool
+  /// Per instance color index (parallel to transforms), or nil for the rep's own color
+  public var colors: [Int32]? = nil
   /// Exact limit surface pieces, when built for analytic ray tracing (nil: render the triangles)
   public var patches: [QuarticPatch]? = nil
   /// Whether patches are thickened into two layers
@@ -103,11 +107,11 @@ func makeManifold(_ tris: [Tri], _ X: [SIMD3<Double>], _ thick: [Double])
 
 /// Group patches of `count` consecutive triangles into representatives, matching signatures to 1e-4
 public func classifyLoopPatches(_ mesh: TriangleSoup, _ X: [SIMD3<Double>], _ thickness: [Double], count: Int,
-                                twoRing: Bool)
+                                twoRing: Bool, standard: Bool = false)
   -> (interior: [Representative], boundary: [Representative], patchRep: [Int32], patchTransform: [Mat4])
 {
   let tolerance = 1e-4
-  precondition(count >= 3 && mesh.nodes == X.count && X.count == thickness.count)
+  precondition(count >= 1 && mesh.nodes == X.count && X.count == thickness.count)
   let patches = mesh.tris.count / count
   precondition(mesh.tris.count == count * patches)
   let neighbors = mesh.sortedNeighbors()
@@ -158,7 +162,7 @@ public func classifyLoopPatches(_ mesh: TriangleSoup, _ X: [SIMD3<Double>], _ th
     for i in 0..<ours { addRotatedNeighbors(neighbors[Int(verts[i])], &map, &verts) }
     // Two ring vertices adjacent to extraordinary vertices (modified Loop has a larger stencil)
     let ring = verts.count
-    for i in ours..<ring where twoRing || neighbors[Int(verts[i])].count != 6 {
+    for i in ours..<ring where !standard && (twoRing || neighbors[Int(verts[i])].count != 6) {
       addRotatedNeighbors(neighbors[Int(verts[i])], &map, &verts)
     }
     // Signature
@@ -272,9 +276,9 @@ public struct FineSurface: Sendable {
 }
 
 public func buildRepGeometry(_ rep: Representative, count: Int, smooth: Int, thickness: Bool, layers: Int,
-                             fine: FineSurface? = nil) -> RepGeometry
+                             fine: FineSurface? = nil, standard: Bool = false) -> RepGeometry
 {
-  var (sm, sX, st) = loopSmooth(rep.mesh, rep.X, rep.thick, levels: smooth)
+  var (sm, sX, st) = loopSmooth(rep.mesh, rep.X, rep.thick, levels: smooth, standard: standard)
   var norm = sm.vertexNormals(sX)
   if let f = fine {
     // Subdivision keeps old vertices first, so vertex v here is vertex v of the finer smoothing

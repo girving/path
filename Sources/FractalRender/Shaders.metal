@@ -50,6 +50,14 @@ struct RepInfo {
   float4 color;
 };
 
+// An instance's user ID: its rep (geometry) in the low 16 bits, and in the high 16 bits zero or one plus the
+// rep info entry holding its color (triangle leaves share meshes between patches of different colors)
+inline uint geometryRep(uint u) { return u & 0xffffu; }
+inline float3 instanceColor(device const RepInfo* reps, uint u) {
+  uint c = u >> 16;
+  return reps[c ? c - 1 : (u & 0xffffu)].color.xyz;
+}
+
 // MARK: Analytic Loop patches
 //
 // Each patch is an exact piece of the Loop limit surface: a quartic Bezier triangle, with a quartic thickness.
@@ -229,7 +237,7 @@ BoxHit quarticIntersection(float3 o [[origin]], float3 d [[direction]], float tm
                            float tmax [[max_distance]], uint prim [[primitive_id]], uint uid [[user_instance_id]],
                            ray_data PatchPayload& payload [[payload]],
                            device const Patch* patches [[buffer(0)]], device const RepInfo* reps [[buffer(1)]]) {
-  RepInfo rep = reps[uid];
+  RepInfo rep = reps[geometryRep(uid)];
   if (rep.layers == 3) {
     // The unit sphere: the nearer root of |o + t d|^2 = 1 beyond tmin, in a cancellation free form
     BoxHit r;
@@ -457,7 +465,7 @@ inline Hit traceScene(constant Uniforms& U, instance_acceleration_structure acce
 #else
   auto result = analytic ? isect.intersect(r, accel, 0xff, table, payload) : isect.intersect(r, accel, 0xff);
 #endif
-  if (analytic && result.type == intersection_type::bounding_box && reps[LEAF_USER_ID(result)].layers == 3) {
+  if (analytic && result.type == intersection_type::bounding_box && reps[geometryRep(LEAF_USER_ID(result))].layers == 3) {
     // Exact sphere: the normal points from its center, and the hit is snapped onto its surface
     h.hit = true;
     h.t = result.distance;
@@ -467,12 +475,12 @@ inline Hit traceScene(constant Uniforms& U, instance_acceleration_structure acce
     h.ng = h.ns = normalize(p - m[3]);
     h.p = m[3] + radius * h.ng;
     h.scale = radius;
-    h.color = reps[LEAF_USER_ID(result)].color.xyz;
+    h.color = instanceColor(reps, LEAF_USER_ID(result));
     h.eps = 2e-5f * radius + 4e-6f * max(max(abs(h.p.x), abs(h.p.y)), abs(h.p.z));
   } else if (analytic && result.type == intersection_type::bounding_box) {
     h.hit = true;
     h.t = result.distance;
-    RepInfo rep = reps[LEAF_USER_ID(result)];
+    RepInfo rep = reps[geometryRep(LEAF_USER_ID(result))];
     device const Patch& patch = patches[rep.patchOffset + result.primitive_id];
     PatchRegs q = loadPatch(patch);
     PatchEval e = evalPatch(q, payload.uv.x, payload.uv.y);
@@ -485,13 +493,13 @@ inline Hit traceScene(constant Uniforms& U, instance_acceleration_structure acce
     float3x3 L = float3x3(m[0], m[1], m[2]);
     h.p = L * pObj + m[3];
     h.ng = h.ns = normalize(L * gObj);
-    h.color = rep.color.xyz;
+    h.color = instanceColor(reps, LEAF_USER_ID(result));
     float sc = length(m[0]);
     h.eps = 1e-4f * sc + 4e-6f * max(max(abs(h.p.x), abs(h.p.y)), abs(h.p.z));
   } else if (result.type == intersection_type::triangle) {
     h.hit = true;
     h.t = result.distance;
-    RepInfo rep = reps[LEAF_USER_ID(result)];
+    RepInfo rep = reps[geometryRep(LEAF_USER_ID(result))];
     uint base = rep.indexOffset + 3 * result.primitive_id;
     uint i0 = indices[base] + rep.vertexOffset, i1 = indices[base + 1] + rep.vertexOffset,
          i2 = indices[base + 2] + rep.vertexOffset;
@@ -505,7 +513,7 @@ inline Hit traceScene(constant Uniforms& U, instance_acceleration_structure acce
     h.p = L * pObj + m[3];
     h.ns = normalize(L * nObj);
     h.ng = normalize(L * gObj);
-    h.color = rep.color.xyz;
+    h.color = instanceColor(reps, LEAF_USER_ID(result));
     float s = length(m[0]);
     h.eps = 1e-4f * s + 4e-6f * max(max(abs(h.p.x), abs(h.p.y)), abs(h.p.z));
   }

@@ -53,10 +53,12 @@ let posterRoot: URL = {
 let rendersDir = posterRoot.appendingPathComponent("renders")
 
 func scene(_ name: String?) -> PosterScene {
-  guard let name, let s = Posters.named(name) else {
+  guard let name, var s = Posters.named(name) else {
     print("scenes: " + Posters.all.map(\.name).joined(separator: " "))
     exit(1)
   }
+  // --triangles: standard Loop rules with single triangles as instanced pieces
+  if CommandLine.arguments.contains("--triangles") { s.surface.triangleLeaves = true }
   return s
 }
 
